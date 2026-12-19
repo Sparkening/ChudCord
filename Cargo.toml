@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/chudcord-core",
+    "crates/chudcord-storage",
+    "crates/chudcord-net",
+    "crates/chudcord-media",
+    "crates/chudcord-ui",
+]
+default-members = ["crates/chudcord-ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+chudcord-core = { path = "crates/chudcord-core" }
+chudcord-storage = { path = "crates/chudcord-storage" }
+chudcord-net = { path = "crates/chudcord-net" }
+chudcord-media = { path = "crates/chudcord-media" }
+
+anyhow = "1"
+argon2 = "0.5"
+base64 = "0.22"
+blake3 = "1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+cpal = "0.18"
+directories = "6"
+ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
+hex = "0.4"
+iced = { version = "0.14", features = ["tokio", "image", "markdown", "svg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+iroh = "1.3"
+nnnoiseless = "0.5"
+rand = "0.8"
+rfd = "0.15"
+rodio = "0.23"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rusty-opus = "1.2"
+rusty_h264 = { version = "0.17", default-features = false, features = ["std", "asm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.28"
+uuid = { version = "1", features = ["v4", "serde"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Registry",
+] }
+winrt-toast-reborn = "0.3"
+x25519-dalek = { version = "2", features = ["static_secrets", "serde"] }
+xcap = "0.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3

@@ -1,0 +1,32 @@
+[package]
+name = "chudcord-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "chudcord"
+path = "src/main.rs"
+
+[dependencies]
+chudcord-core.workspace = true
+chudcord-storage.workspace = true
+chudcord-net.workspace = true
+chudcord-media.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+directories.workspace = true
+iced.workspace = true
+image.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+winrt-toast-reborn.workspace = true
