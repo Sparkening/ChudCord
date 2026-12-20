@@ -32,7 +32,15 @@ import {
 } from "../lib/customization";
 import { EASE_FLUID, SPRING_GLIDE, SPRING_POP, TRANSITION_EXIT } from "../lib/motion";
 import { Avatar } from "./Avatar";
-import type { AppConfig, BaseThemeId, ColorThemeId, Space, ThemeId, UserProfile } from "../lib/types";
+import type {
+  AppConfig,
+  BaseThemeId,
+  ColorThemeId,
+  Space,
+  SpaceMemberProfile,
+  ThemeId,
+  UserProfile,
+} from "../lib/types";
 
 const DARK_BASE_THEMES: { id: BaseThemeId; color: string; label: string }[] = [
   { id: "ash", color: "#313338", label: "Ash" },
@@ -83,6 +91,7 @@ interface SettingsModalProps {
   onChangeTheme: (t: ThemeId) => void;
   onToggleCompact: () => void;
   onSaveProfile: (p: UserProfile) => Promise<void>;
+  onSaveSpaceMemberProfile: (spaceId: string, mp: SpaceMemberProfile) => Promise<void>;
   onSaveConfig: (c: AppConfig) => Promise<void>;
   onToast: (msg: string) => void;
 }
@@ -100,6 +109,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChangeTheme,
   onToggleCompact,
   onSaveProfile,
+  onSaveSpaceMemberProfile,
   onSaveConfig,
   onToast,
 }) => {
@@ -337,12 +347,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <button
             className="btn-brand"
             onClick={async () => {
-              await onSaveProfile(draftProfile);
-              onToast(
-                profileScope === "main"
-                  ? "Profile saved & signed with Ed25519!"
-                  : "Per-server profile saved!"
-              );
+              if (profileScope === "main") {
+                await onSaveProfile(draftProfile);
+                onToast("Profile saved & synced via Ed25519!");
+              } else {
+                await onSaveSpaceMemberProfile(profileScope, {
+                  nickname: draftProfile.display_name.trim() || null,
+                  avatar_blob: draftProfile.avatar_blob,
+                  banner_blob: draftProfile.banner_blob,
+                  bio: draftProfile.bio.trim() || null,
+                  avatar_decoration: draftProfile.avatar_decoration,
+                  profile_frame: draftProfile.profile_frame,
+                  updated_at_ms: Date.now(),
+                });
+                onToast("Per-server profile saved & synced!");
+              }
             }}
           >
             Save Changes

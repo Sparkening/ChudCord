@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ChevronDown,
+  CornerDownRight,
   Hash,
   Mail,
   MessageSquare,
@@ -14,12 +15,14 @@ import {
 } from "lucide-react";
 import { Avatar } from "./Avatar";
 import { EASE_FLUID, SPRING_GLIDE, TRANSITION_EXIT } from "../lib/motion";
-import type {
-  Channel,
-  ChannelKind,
-  ContextMenuItem,
-  Space,
-  UserProfile,
+import {
+  PERMISSIONS,
+  hasPermission,
+  type Channel,
+  type ChannelKind,
+  type ContextMenuItem,
+  type Space,
+  type UserProfile,
 } from "../lib/types";
 
 interface ChannelSidebarProps {
@@ -33,10 +36,15 @@ interface ChannelSidebarProps {
   activeDmId: string | null;
   activeVoiceChannelId: string | null;
   localProfile: UserProfile;
+  myPermissions: number;
   onSelectChannel: (channel: Channel) => void;
   onSelectFriends: () => void;
   onSelectDm: (spaceId: string) => void;
   onOpenCreateChannel: (kind: ChannelKind) => void;
+  onEditChannel: (channel: Channel) => void;
+  onOpenInvite: () => void;
+  onOpenServerSettings: (tab?: "overview" | "roles" | "members") => void;
+  onOpenDmConnect: (tab: "group" | "friend") => void;
   onOpenSettings: (tab?: string) => void;
   onContextMenu: (e: React.MouseEvent, items: ContextMenuItem[]) => void;
   onToast: (msg: string) => void;
@@ -66,16 +74,26 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   activeDmId,
   activeVoiceChannelId,
   localProfile,
+  myPermissions,
   onSelectChannel,
   onSelectFriends,
   onSelectDm,
   onOpenCreateChannel,
+  onEditChannel,
+  onOpenInvite,
+  onOpenServerSettings,
+  onOpenDmConnect,
   onOpenSettings,
   onContextMenu,
   onToast,
 }) => {
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const canManageChannels = hasPermission(myPermissions, PERMISSIONS.MANAGE_CHANNELS);
+  const canOpenServerSettings =
+    hasPermission(myPermissions, PERMISSIONS.MANAGE_GUILD) ||
+    hasPermission(myPermissions, PERMISSIONS.MANAGE_ROLES) ||
+    hasPermission(myPermissions, PERMISSIONS.KICK_MEMBERS);
 
   if (mode === "home") {
     return (
@@ -115,7 +133,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
             <button
               className="titlebar-btn"
               title="New DM / Group DM"
-              onClick={() => onToast("New DM via chudcord://user/... ticket arrives in Phase 3")}
+              onClick={() => onOpenDmConnect("group")}
             >
               <Plus size={14} />
             </button>
@@ -177,10 +195,29 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
     );
   }
 
-  const textChannels = channels.filter((c) => c.kind === "Text");
-  const voiceChannels = channels.filter((c) => c.kind === "Voice");
+  const customCategories = channels
+    .filter((c) => c.kind === "Category")
+    .sort((a, b) => a.position - b.position);
+  const customCatIds = new Set(customCategories.map((c) => c.id));
+  const threadsByParent = new Map<string, Channel[]>();
+  for (const c of channels) {
+    if (c.kind === "Thread" && c.parent_channel_id) {
+      const list = threadsByParent.get(c.parent_channel_id) ?? [];
+      list.push(c);
+      threadsByParent.set(c.parent_channel_id, list);
+    }
+  }
+  const isUncategorized = (c: Channel) =>
+    !c.category_id || !customCatIds.has(c.category_id);
+
+  const textChannels = channels.filter(
+    (c) => c.kind === "Text" && isUncategorized(c)
+  );
+  const voiceChannels = channels.filter(
+    (c) => c.kind === "Voice" && isUncategorized(c)
+  );
   const otherChannels = channels.filter(
-    (c) => c.kind === "Stage" || c.kind === "Forum"
+    (c) => (c.kind === "Stage" || c.kind === "Forum") && isUncategorized(c)
   );
 
   const renderCategory = (
@@ -204,14 +241,16 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
             />
             <span>{label}</span>
           </button>
-          <button
-            className="titlebar-btn"
-            style={{ width: 20, height: 20 }}
-            title={`Create ${createKind} Channel`}
-            onClick={() => onOpenCreateChannel(createKind)}
-          >
-            <Plus size={14} />
-          </button>
+          {canManageChannels && (
+            <button
+              className="titlebar-btn"
+              style={{ width: 20, height: 20 }}
+              title={`Create ${createKind} Channel`}
+              onClick={() => onOpenCreateChannel(createKind)}
+            >
+              <Plus size={14} />
+            </button>
+          )}
         </div>
         <AnimatePresence initial={false}>
           {!isCollapsed && (
@@ -242,7 +281,9 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                               onToast("Copied channel ID");
                             },
                           },
-                          { label: "Edit Channel", separatorBefore: true, onClick: () => onToast("Channel editor lands in Phase 3") },
+                          ...(canManageChannels
+                            ? [{ label: "Edit Channel", separatorBefore: true, onClick: () => onEditChannel(ch) }]
+                            : []),
                         ])
                       }
                     >
@@ -266,6 +307,30 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                         </span>
                       )}
                     </button>
+                    {(threadsByParent.get(ch.id) ?? []).map((th) => {
+                      const thActive = activeChannelId === th.id;
+                      return (
+                        <button
+                          key={th.id}
+                          className={`channel-row thread-row${thActive ? " active" : ""}`}
+                          onClick={() => onSelectChannel(th)}
+                        >
+                          {thActive && (
+                            <motion.span
+                              layoutId="channel-active-bg"
+                              className="row-active-pill"
+                              transition={SPRING_GLIDE}
+                            />
+                          )}
+                          <span style={{ position: "relative", zIndex: 1, display: "flex", opacity: 0.7 }}>
+                            <CornerDownRight size={13} />
+                          </span>
+                          <span className="channel-row-name" style={{ position: "relative", zIndex: 1, fontSize: 13 }}>
+                            {th.name}
+                          </span>
+                        </button>
+                      );
+                    })}
                     <AnimatePresence initial={false}>
                       {ch.kind === "Voice" && activeVoiceChannelId === ch.id && (
                         <motion.div
@@ -329,26 +394,25 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               <button
                 className="menu-item"
                 onClick={() => {
-                  navigator.clipboard?.writeText(
-                    `chudcord://invite/${activeSpace.vanity_slug ?? activeSpace.id}`
-                  );
-                  onToast("Copied chudcord://invite ticket!");
+                  onOpenInvite();
                   setDropdownOpen(false);
                 }}
               >
                 <UserPlus size={15} />
                 Invite People
               </button>
-              <button
-                className="menu-item"
-                onClick={() => {
-                  onOpenCreateChannel("Text");
-                  setDropdownOpen(false);
-                }}
-              >
-                <Plus size={15} />
-                Create Channel
-              </button>
+              {canManageChannels && (
+                <button
+                  className="menu-item"
+                  onClick={() => {
+                    onOpenCreateChannel("Text");
+                    setDropdownOpen(false);
+                  }}
+                >
+                  <Plus size={15} />
+                  Create Channel
+                </button>
+              )}
               <button
                 className="menu-item"
                 onClick={() => {
@@ -359,16 +423,20 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                 <Pencil size={15} />
                 Edit Server Profile
               </button>
-              <div className="context-sep" />
-              <button
-                className="menu-item"
-                onClick={() => {
-                  onOpenSettings("account");
-                  setDropdownOpen(false);
-                }}
-              >
-                Server Settings
-              </button>
+              {canOpenServerSettings && (
+                <>
+                  <div className="context-sep" />
+                  <button
+                    className="menu-item"
+                    onClick={() => {
+                      onOpenServerSettings("overview");
+                      setDropdownOpen(false);
+                    }}
+                  >
+                    Server Settings
+                  </button>
+                </>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
@@ -378,6 +446,14 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
         {renderCategory("text", "Text Channels", textChannels, "Text")}
         {renderCategory("voice", "Voice Channels", voiceChannels, "Voice")}
         {renderCategory("sf", "Stage & Forums", otherChannels, "Stage")}
+        {customCategories.map((cat) =>
+          renderCategory(
+            cat.id,
+            cat.name,
+            channels.filter((c) => c.category_id === cat.id && c.kind !== "Category" && c.kind !== "Thread"),
+            "Text"
+          )
+        )}
       </div>
     </aside>
   );

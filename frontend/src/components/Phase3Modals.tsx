@@ -1,0 +1,1435 @@
+import React, { useEffect, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import {
+  Check,
+  Copy,
+  Hash,
+  MessageSquare,
+  Plus,
+  Radio,
+  Shield,
+  Trash2,
+  UserPlus,
+  Users,
+  Volume2,
+  X,
+} from "lucide-react";
+import { Avatar } from "./Avatar";
+import { rgbHex } from "../lib/bridge";
+import { EASE_FLUID, SPRING_GLIDE, TRANSITION_EXIT } from "../lib/motion";
+import {
+  PERMISSION_LIST,
+  PERMISSIONS,
+  hasPermission,
+  togglePermissionFlag,
+  type Channel,
+  type ChannelKind,
+  type GuildRole,
+  type Member,
+  type PollOption,
+  type Space,
+  type UserProfile,
+} from "../lib/types";
+
+const ROLE_SWATCHES = [
+  "#5865f2",
+  "#3ba55d",
+  "#00a8fc",
+  "#eb459e",
+  "#faa61a",
+  "#ed4245",
+  "#9b59b6",
+  "#1abc9c",
+  "#f1c40f",
+  "#e67e22",
+];
+
+function hexToRgbInt(hex: string): number {
+  const cleaned = hex.replace(/[^0-9a-fA-F]/g, "").slice(0, 6);
+  const parsed = parseInt(cleaned || "5865f2", 16);
+  return Number.isFinite(parsed) ? parsed : 0x5865f2;
+}
+
+// =============================================================================
+// Create Server / Join via Invite Ticket Modal
+// =============================================================================
+interface CreateJoinServerModalProps {
+  open: boolean;
+  initialTab: "create" | "join";
+  onClose: () => void;
+  onCreate: (name: string, description: string, vanitySlug: string | null) => Promise<void>;
+  onJoin: (ticket: string) => Promise<void>;
+}
+
+export const CreateJoinServerModal: React.FC<CreateJoinServerModalProps> = ({
+  open,
+  initialTab,
+  onClose,
+  onCreate,
+  onJoin,
+}) => {
+  const [tab, setTab] = useState<"create" | "join">(initialTab);
+  const [name, setName] = useState("");
+  const [desc, setDesc] = useState("");
+  const [vanity, setVanity] = useState("");
+  const [ticket, setTicket] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+      setError(null);
+    }
+  }, [open, initialTab]);
+
+  const submit = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      if (tab === "create") {
+        if (!name.trim()) throw new Error("Enter a server name.");
+        await onCreate(name.trim(), desc.trim() || "Serverless P2P Guild", vanity.trim() || null);
+        setName("");
+        setDesc("");
+        setVanity("");
+      } else {
+        if (!ticket.trim()) throw new Error("Paste a chudcord://invite/... ticket.");
+        await onJoin(ticket.trim());
+        setTicket("");
+      }
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="cj-server-bg"
+          className="modal-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1, transition: { duration: 0.18 } }}
+          exit={{ opacity: 0, transition: TRANSITION_EXIT }}
+          onClick={onClose}
+        >
+          <motion.div
+            className="small-modal p3-modal"
+            role="dialog"
+            initial={{ opacity: 0, scale: 0.95, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.22, ease: EASE_FLUID } }}
+            exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p3-modal-header">
+              <div>
+                <h2 className="p3-modal-title">
+                  {tab === "create" ? "Create a Server" : "Join via Invite Ticket"}
+                </h2>
+                <div className="p3-modal-sub">
+                  Peer-to-peer over Iroh QUIC — signed locally with Ed25519.
+                </div>
+              </div>
+              <button className="titlebar-btn" onClick={onClose} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p3-seg-tabs">
+              {(["create", "join"] as const).map((t) => (
+                <button
+                  key={t}
+                  className={`p3-seg-tab${tab === t ? " active" : ""}`}
+                  onClick={() => {
+                    setTab(t);
+                    setError(null);
+                  }}
+                >
+                  {tab === t && (
+                    <motion.span
+                      layoutId="cj-server-tab-pill"
+                      className="p3-seg-pill"
+                      transition={SPRING_GLIDE}
+                    />
+                  )}
+                  <span style={{ position: "relative", zIndex: 1 }}>
+                    {t === "create" ? "Create Server" : "Join Invite"}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <AnimatePresence mode="wait">
+              {tab === "create" ? (
+                <motion.div
+                  key="tab-create"
+                  className="p3-form-stack"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0, transition: { duration: 0.16, ease: EASE_FLUID } }}
+                  exit={{ opacity: 0, y: -4, transition: { duration: 0.1 } }}
+                >
+                  <label className="p3-field">
+                    <span className="section-kicker">Server Name</span>
+                    <input
+                      className="field-input"
+                      placeholder="Rust Builders"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && void submit()}
+                      autoFocus
+                    />
+                  </label>
+                  <label className="p3-field">
+                    <span className="section-kicker">Description</span>
+                    <input
+                      className="field-input"
+                      placeholder="What is this community about?"
+                      value={desc}
+                      onChange={(e) => setDesc(e.target.value)}
+                    />
+                  </label>
+                  <label className="p3-field">
+                    <span className="section-kicker">Vanity Invite Label (optional)</span>
+                    <input
+                      className="field-input"
+                      placeholder="rust-builders"
+                      value={vanity}
+                      onChange={(e) => setVanity(e.target.value)}
+                    />
+                  </label>
+                </motion.div>
+              ) : (
+                <motion.div
+                  key="tab-join"
+                  className="p3-form-stack"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0, transition: { duration: 0.16, ease: EASE_FLUID } }}
+                  exit={{ opacity: 0, y: -4, transition: { duration: 0.1 } }}
+                >
+                  <label className="p3-field">
+                    <span className="section-kicker">Invite Ticket</span>
+                    <textarea
+                      className="field-textarea"
+                      style={{ minHeight: 88, fontFamily: "monospace", fontSize: 12 }}
+                      placeholder="chudcord://invite/..."
+                      value={ticket}
+                      onChange={(e) => setTicket(e.target.value)}
+                      autoFocus
+                    />
+                  </label>
+                  <div className="p3-hint">
+                    Connects directly to the inviter peer and syncs channels, roles, and history.
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {error && <div className="p3-error">{error}</div>}
+
+            <div className="p3-modal-footer">
+              <button className="btn-secondary" onClick={onClose}>
+                Cancel
+              </button>
+              <button className="btn-brand" disabled={busy} onClick={() => void submit()}>
+                {busy ? "Working…" : tab === "create" ? "Create Server" : "Join Server"}
+              </button>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+};
+
+// =============================================================================
+// Invite Ticket Modal
+// =============================================================================
+interface InviteModalProps {
+  open: boolean;
+  space: Space | null;
+  canManageGuild: boolean;
+  onGenerate: (spaceId: string, vanitySlug?: string | null) => Promise<string>;
+  onClose: () => void;
+  onToast: (msg: string) => void;
+}
+
+export const InviteModal: React.FC<InviteModalProps> = ({
+  open,
+  space,
+  canManageGuild,
+  onGenerate,
+  onClose,
+  onToast,
+}) => {
+  const [vanity, setVanity] = useState("");
+  const [ticket, setTicket] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!open || !space) return;
+    setVanity(space.vanity_slug ?? "");
+    setCopied(false);
+    void onGenerate(space.id).then(setTicket).catch((e) => onToast(String(e)));
+  }, [open, space, onGenerate, onToast]);
+
+  const regenerate = async () => {
+    if (!space) return;
+    const t = await onGenerate(space.id, vanity.trim() || null);
+    setTicket(t);
+    onToast("Updated vanity invite ticket");
+  };
+
+  const copyTicket = () => {
+    if (!ticket) return;
+    void navigator.clipboard?.writeText(ticket);
+    setCopied(true);
+    onToast("Copied invite ticket!");
+    window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <AnimatePresence>
+      {open && space && (
+        <motion.div
+          key="invite-modal-bg"
+          className="modal-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1, transition: { duration: 0.18 } }}
+          exit={{ opacity: 0, transition: TRANSITION_EXIT }}
+          onClick={onClose}
+        >
+          <motion.div
+            className="small-modal p3-modal"
+            role="dialog"
+            initial={{ opacity: 0, scale: 0.95, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.22, ease: EASE_FLUID } }}
+            exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p3-modal-header">
+              <div>
+                <h2 className="p3-modal-title">Invite friends to {space.name}</h2>
+                <div className="p3-modal-sub">
+                  Share this encrypted P2P ticket — no server link expiration.
+                </div>
+              </div>
+              <button className="titlebar-btn" onClick={onClose} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+
+            {canManageGuild && (
+              <div className="p3-field">
+                <span className="section-kicker">Vanity Invite Label</span>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    className="field-input"
+                    style={{ flex: 1 }}
+                    placeholder="custom-label"
+                    value={vanity}
+                    onChange={(e) => setVanity(e.target.value)}
+                  />
+                  <button className="btn-secondary" onClick={() => void regenerate()}>
+                    Apply
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="p3-field">
+              <span className="section-kicker">P2P Invite Ticket</span>
+              <div className="p3-copy-row">
+                <input
+                  className="field-input"
+                  style={{ flex: 1, fontFamily: "monospace", fontSize: 12 }}
+                  value={ticket}
+                  readOnly
+                />
+                <button className="btn-brand" onClick={copyTicket} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  {copied ? <Check size={14} /> : <Copy size={14} />}
+                  {copied ? "Copied" : "Copy"}
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+};
+
+// =============================================================================
+// Create Group DM / Add Friend Modal
+// =============================================================================
+interface DmConnectModalProps {
+  open: boolean;
+  initialTab: "group" | "friend";
+  profiles: Record<string, UserProfile>;
+  localUserId: string;
+  onClose: () => void;
+  onCreateGroupDm: (name: string, memberIds: string[]) => Promise<void>;
+  onGenerateFriendTicket: () => Promise<string>;
+  onAddFriend: (ticket: string) => Promise<void>;
+  onToast: (msg: string) => void;
+}
+
+export const DmConnectModal: React.FC<DmConnectModalProps> = ({
+  open,
+  initialTab,
+  profiles,
+  localUserId,
+  onClose,
+  onCreateGroupDm,
+  onGenerateFriendTicket,
+  onAddFriend,
+  onToast,
+}) => {
+  const [tab, setTab] = useState<"group" | "friend">(initialTab);
+  const [groupName, setGroupName] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [myTicket, setMyTicket] = useState("");
+  const [peerTicket, setPeerTicket] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const peers = Object.values(profiles).filter((p) => p.user_id !== localUserId);
+
+  useEffect(() => {
+    if (!open) return;
+    setTab(initialTab);
+    setError(null);
+    setSelected([]);
+    setGroupName("");
+    void onGenerateFriendTicket().then(setMyTicket).catch(() => {});
+  }, [open, initialTab, onGenerateFriendTicket]);
+
+  const togglePeer = (uid: string) => {
+    setSelected((prev) =>
+      prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid]
+    );
+  };
+
+  const submit = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      if (tab === "group") {
+        if (selected.length === 0) throw new Error("Select at least one peer to invite.");
+        const fallbackName = selected
+          .map((id) => profiles[id]?.display_name ?? id.slice(0, 6))
+          .join(", ");
+        await onCreateGroupDm(groupName.trim() || fallbackName, selected);
+      } else {
+        if (!peerTicket.trim()) throw new Error("Paste a chudcord://user/... friend ticket.");
+        await onAddFriend(peerTicket.trim());
+        setPeerTicket("");
+      }
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="dm-connect-bg"
+          className="modal-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1, transition: { duration: 0.18 } }}
+          exit={{ opacity: 0, transition: TRANSITION_EXIT }}
+          onClick={onClose}
+        >
+          <motion.div
+            className="small-modal p3-modal"
+            role="dialog"
+            initial={{ opacity: 0, scale: 0.95, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.22, ease: EASE_FLUID } }}
+            exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p3-modal-header">
+              <div>
+                <h2 className="p3-modal-title">
+                  {tab === "group" ? "Create Group DM" : "Add Friend"}
+                </h2>
+                <div className="p3-modal-sub">
+                  End-to-end encrypted directly between peers using X25519 + XChaCha20.
+                </div>
+              </div>
+              <button className="titlebar-btn" onClick={onClose} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p3-seg-tabs">
+              {(["group", "friend"] as const).map((t) => (
+                <button
+                  key={t}
+                  className={`p3-seg-tab${tab === t ? " active" : ""}`}
+                  onClick={() => {
+                    setTab(t);
+                    setError(null);
+                  }}
+                >
+                  {tab === t && (
+                    <motion.span
+                      layoutId="dm-connect-tab-pill"
+                      className="p3-seg-pill"
+                      transition={SPRING_GLIDE}
+                    />
+                  )}
+                  <span style={{ position: "relative", zIndex: 1 }}>
+                    {t === "group" ? "Group DM" : "Add Friend"}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <AnimatePresence mode="wait">
+              {tab === "group" ? (
+                <motion.div
+                  key="dm-tab-group"
+                  className="p3-form-stack"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0, transition: { duration: 0.16, ease: EASE_FLUID } }}
+                  exit={{ opacity: 0, y: -4, transition: { duration: 0.1 } }}
+                >
+                  <label className="p3-field">
+                    <span className="section-kicker">Group Name (optional)</span>
+                    <input
+                      className="field-input"
+                      placeholder="Late Night Squad"
+                      value={groupName}
+                      onChange={(e) => setGroupName(e.target.value)}
+                    />
+                  </label>
+                  <div className="p3-field">
+                    <span className="section-kicker">Select Peers ({selected.length})</span>
+                    <div className="p3-peer-list">
+                      {peers.length === 0 ? (
+                        <div className="p3-hint" style={{ padding: 10 }}>
+                          No peers discovered yet. Join a server or add a friend ticket first.
+                        </div>
+                      ) : (
+                        peers.map((p) => {
+                          const checked = selected.includes(p.user_id);
+                          return (
+                            <button
+                              key={p.user_id}
+                              type="button"
+                              className={`p3-peer-item${checked ? " selected" : ""}`}
+                              onClick={() => togglePeer(p.user_id)}
+                            >
+                              <Avatar
+                                name={p.display_name}
+                                seed={p.user_id}
+                                blobHash={p.avatar_blob}
+                                size={28}
+                                status={p.presence}
+                              />
+                              <div style={{ flex: 1, minWidth: 0, textAlign: "left" }}>
+                                <div style={{ fontWeight: 600, fontSize: 13.5 }}>{p.display_name}</div>
+                                <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{p.handle}</div>
+                              </div>
+                              <span className={`p3-check-box${checked ? " checked" : ""}`}>
+                                {checked && <Check size={12} />}
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                </motion.div>
+              ) : (
+                <motion.div
+                  key="dm-tab-friend"
+                  className="p3-form-stack"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0, transition: { duration: 0.16, ease: EASE_FLUID } }}
+                  exit={{ opacity: 0, y: -4, transition: { duration: 0.1 } }}
+                >
+                  <div className="p3-field">
+                    <span className="section-kicker">Your Friend Ticket</span>
+                    <div className="p3-copy-row">
+                      <input
+                        className="field-input"
+                        style={{ flex: 1, fontFamily: "monospace", fontSize: 12 }}
+                        value={myTicket}
+                        readOnly
+                      />
+                      <button
+                        className="btn-secondary"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(myTicket);
+                          onToast("Copied your friend ticket!");
+                        }}
+                      >
+                        <Copy size={14} />
+                      </button>
+                    </div>
+                  </div>
+                  <label className="p3-field">
+                    <span className="section-kicker">Peer Friend Ticket</span>
+                    <textarea
+                      className="field-textarea"
+                      style={{ minHeight: 82, fontFamily: "monospace", fontSize: 12 }}
+                      placeholder="chudcord://user/..."
+                      value={peerTicket}
+                      onChange={(e) => setPeerTicket(e.target.value)}
+                      autoFocus
+                    />
+                  </label>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {error && <div className="p3-error">{error}</div>}
+
+            <div className="p3-modal-footer">
+              <button className="btn-secondary" onClick={onClose}>
+                Cancel
+              </button>
+              <button className="btn-brand" disabled={busy} onClick={() => void submit()}>
+                {busy
+                  ? "Connecting…"
+                  : tab === "group"
+                  ? "Create Group DM"
+                  : "Send Handshake"}
+              </button>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+};
+
+// =============================================================================
+// Channel Create / Edit Modal
+// =============================================================================
+interface ChannelEditorModalProps {
+  open: boolean;
+  editing: Channel | null;
+  initialKind: ChannelKind;
+  categories: Channel[];
+  onClose: () => void;
+  onCreate: (
+    name: string,
+    kind: ChannelKind,
+    topic: string,
+    categoryId: string | null,
+    bitrateKbps: number
+  ) => Promise<void>;
+  onUpdate: (
+    channelId: string,
+    name: string,
+    topic: string,
+    categoryId: string | null,
+    position: number,
+    bitrateKbps: number
+  ) => Promise<void>;
+  onDelete: (channelId: string) => Promise<void>;
+}
+
+const CHANNEL_KINDS: { kind: ChannelKind; label: string; icon: React.ReactNode }[] = [
+  { kind: "Text", label: "Text", icon: <Hash size={15} /> },
+  { kind: "Voice", label: "Voice", icon: <Volume2 size={15} /> },
+  { kind: "Stage", label: "Stage", icon: <Radio size={15} /> },
+  { kind: "Forum", label: "Forum", icon: <MessageSquare size={15} /> },
+  { kind: "Category", label: "Category", icon: <Users size={15} /> },
+];
+
+export const ChannelEditorModal: React.FC<ChannelEditorModalProps> = ({
+  open,
+  editing,
+  initialKind,
+  categories,
+  onClose,
+  onCreate,
+  onUpdate,
+  onDelete,
+}) => {
+  const [kind, setKind] = useState<ChannelKind>(initialKind);
+  const [name, setName] = useState("");
+  const [topic, setTopic] = useState("");
+  const [categoryId, setCategoryId] = useState("");
+  const [bitrate, setBitrate] = useState(384);
+
+  useEffect(() => {
+    if (!open) return;
+    if (editing) {
+      setKind(editing.kind);
+      setName(editing.name);
+      setTopic(editing.topic);
+      setCategoryId(editing.category_id ?? "");
+      setBitrate(editing.bitrate_kbps || 384);
+    } else {
+      setKind(initialKind);
+      setName("");
+      setTopic("");
+      setCategoryId("");
+      setBitrate(384);
+    }
+  }, [open, editing, initialKind]);
+
+  const submit = async () => {
+    if (!name.trim()) return;
+    const cleanName =
+      kind === "Category" || kind === "Voice"
+        ? name.trim()
+        : name.trim().toLowerCase().replace(/\s+/g, "-");
+    if (editing) {
+      await onUpdate(
+        editing.id,
+        cleanName,
+        topic.trim(),
+        categoryId || null,
+        editing.position,
+        bitrate
+      );
+    } else {
+      await onCreate(cleanName, kind, topic.trim(), categoryId || null, bitrate);
+    }
+    onClose();
+  };
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="ch-editor-bg"
+          className="modal-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1, transition: { duration: 0.18 } }}
+          exit={{ opacity: 0, transition: TRANSITION_EXIT }}
+          onClick={onClose}
+        >
+          <motion.div
+            className="small-modal p3-modal"
+            role="dialog"
+            initial={{ opacity: 0, scale: 0.95, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.22, ease: EASE_FLUID } }}
+            exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p3-modal-header">
+              <h2 className="p3-modal-title">
+                {editing ? `Edit #${editing.name}` : `Create ${kind}`}
+              </h2>
+              <button className="titlebar-btn" onClick={onClose} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+
+            {!editing && (
+              <div className="p3-field">
+                <span className="section-kicker">Channel Type</span>
+                <div className="p3-kind-grid">
+                  {CHANNEL_KINDS.map((k) => (
+                    <button
+                      key={k.kind}
+                      type="button"
+                      className={`p3-kind-btn${kind === k.kind ? " active" : ""}`}
+                      onClick={() => setKind(k.kind)}
+                    >
+                      {k.icon}
+                      <span>{k.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <label className="p3-field">
+              <span className="section-kicker">Name</span>
+              <input
+                className="field-input"
+                placeholder={kind === "Category" ? "Community" : "new-channel"}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && void submit()}
+                autoFocus
+              />
+            </label>
+
+            {kind !== "Category" && (
+              <>
+                <label className="p3-field">
+                  <span className="section-kicker">Topic</span>
+                  <input
+                    className="field-input"
+                    placeholder="Channel description"
+                    value={topic}
+                    onChange={(e) => setTopic(e.target.value)}
+                  />
+                </label>
+                {categories.length > 0 && (
+                  <label className="p3-field">
+                    <span className="section-kicker">Category</span>
+                    <select
+                      className="field-input"
+                      value={categoryId}
+                      onChange={(e) => setCategoryId(e.target.value)}
+                    >
+                      <option value="">No category</option>
+                      {categories.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {(kind === "Voice" || kind === "Stage") && (
+                  <label className="p3-field">
+                    <span className="section-kicker">
+                      Opus Audio Bitrate — {bitrate} kbps
+                    </span>
+                    <input
+                      type="range"
+                      min={32}
+                      max={384}
+                      step={16}
+                      value={bitrate}
+                      onChange={(e) => setBitrate(Number(e.target.value))}
+                    />
+                  </label>
+                )}
+              </>
+            )}
+
+            <div className="p3-modal-footer" style={{ justifyContent: editing ? "space-between" : "flex-end" }}>
+              {editing && (
+                <button
+                  className="btn-danger"
+                  onClick={async () => {
+                    await onDelete(editing.id);
+                    onClose();
+                  }}
+                >
+                  <Trash2 size={14} /> Delete Channel
+                </button>
+              )}
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="btn-secondary" onClick={onClose}>
+                  Cancel
+                </button>
+                <button className="btn-brand" onClick={() => void submit()}>
+                  {editing ? "Save Changes" : "Create"}
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+};
+
+// =============================================================================
+// Create Poll Modal
+// =============================================================================
+interface CreatePollModalProps {
+  open: boolean;
+  onClose: () => void;
+  onCreate: (
+    question: string,
+    options: PollOption[],
+    allowMultiselect: boolean,
+    durationHours: number | null
+  ) => Promise<void>;
+}
+
+export const CreatePollModal: React.FC<CreatePollModalProps> = ({
+  open,
+  onClose,
+  onCreate,
+}) => {
+  const [question, setQuestion] = useState("");
+  const [options, setOptions] = useState(["", ""]);
+  const [multi, setMulti] = useState(false);
+  const [duration, setDuration] = useState<string>("24");
+
+  useEffect(() => {
+    if (open) {
+      setQuestion("");
+      setOptions(["", ""]);
+      setMulti(false);
+      setDuration("24");
+    }
+  }, [open]);
+
+  const submit = async () => {
+    const clean = options
+      .map((o) => o.trim())
+      .filter(Boolean)
+      .map((text) => ({ text, emoji: null }));
+    if (!question.trim() || clean.length < 2) return;
+    await onCreate(question.trim(), clean, multi, duration === "none" ? null : Number(duration));
+    onClose();
+  };
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="poll-modal-bg"
+          className="modal-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1, transition: { duration: 0.18 } }}
+          exit={{ opacity: 0, transition: TRANSITION_EXIT }}
+          onClick={onClose}
+        >
+          <motion.div
+            className="small-modal p3-modal"
+            role="dialog"
+            initial={{ opacity: 0, scale: 0.95, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.22, ease: EASE_FLUID } }}
+            exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p3-modal-header">
+              <h2 className="p3-modal-title">Create a Poll</h2>
+              <button className="titlebar-btn" onClick={onClose} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+            <label className="p3-field">
+              <span className="section-kicker">Question</span>
+              <input
+                className="field-input"
+                placeholder="What should we play tonight?"
+                value={question}
+                onChange={(e) => setQuestion(e.target.value)}
+                autoFocus
+              />
+            </label>
+            <div className="p3-field">
+              <span className="section-kicker">Answers</span>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {options.map((opt, idx) => (
+                  <div key={idx} style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="field-input"
+                      style={{ flex: 1 }}
+                      placeholder={`Option ${idx + 1}`}
+                      value={opt}
+                      onChange={(e) => {
+                        const next = [...options];
+                        next[idx] = e.target.value;
+                        setOptions(next);
+                      }}
+                    />
+                    {options.length > 2 && (
+                      <button
+                        className="titlebar-btn"
+                        onClick={() => setOptions(options.filter((_, i) => i !== idx))}
+                      >
+                        <X size={14} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {options.length < 6 && (
+                  <button
+                    className="btn-secondary"
+                    style={{ alignSelf: "flex-start" }}
+                    onClick={() => setOptions([...options, ""])}
+                  >
+                    <Plus size={14} /> Add Option
+                  </button>
+                )}
+              </div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                <input type="checkbox" checked={multi} onChange={(e) => setMulti(e.target.checked)} />
+                Allow multiple answers
+              </label>
+              <select className="field-input" style={{ width: 130 }} value={duration} onChange={(e) => setDuration(e.target.value)}>
+                <option value="1">1 hour</option>
+                <option value="8">8 hours</option>
+                <option value="24">24 hours</option>
+                <option value="168">7 days</option>
+                <option value="none">No limit</option>
+              </select>
+            </div>
+            <div className="p3-modal-footer">
+              <button className="btn-secondary" onClick={onClose}>
+                Cancel
+              </button>
+              <button className="btn-brand" onClick={() => void submit()}>
+                Post Poll
+              </button>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+};
+
+// =============================================================================
+// Server Settings Modal (Overview, Roles & Permissions, Members)
+// =============================================================================
+interface ServerSettingsModalProps {
+  open: boolean;
+  initialTab: "overview" | "roles" | "members";
+  space: Space | null;
+  roles: GuildRole[];
+  members: Member[];
+  profiles: Record<string, UserProfile>;
+  localUserId: string;
+  myPermissions: number;
+  onClose: () => void;
+  onUpdateSpace: (name: string, description: string, vanitySlug: string | null) => Promise<void>;
+  onLeaveSpace: () => Promise<void>;
+  onUpsertRole: (
+    roleId: string | null,
+    name: string,
+    colorRgb: number,
+    hoisted: boolean,
+    position: number,
+    permissionsMask: number,
+    mentionable: boolean
+  ) => Promise<GuildRole>;
+  onDeleteRole: (roleId: string) => Promise<void>;
+  onSetMemberRoles: (targetUserId: string, roleIds: string[]) => Promise<void>;
+  onKickMember: (targetUserId: string) => Promise<void>;
+  onToast: (msg: string) => void;
+}
+
+export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
+  open,
+  initialTab,
+  space,
+  roles,
+  members,
+  profiles,
+  localUserId,
+  myPermissions,
+  onClose,
+  onUpdateSpace,
+  onLeaveSpace,
+  onUpsertRole,
+  onDeleteRole,
+  onSetMemberRoles,
+  onKickMember,
+  onToast,
+}) => {
+  const [tab, setTab] = useState<"overview" | "roles" | "members">(initialTab);
+  const [name, setName] = useState("");
+  const [desc, setDesc] = useState("");
+  const [vanity, setVanity] = useState("");
+
+  const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
+  const [roleName, setRoleName] = useState("");
+  const [roleColor, setRoleColor] = useState("#5865f2");
+  const [roleHoisted, setRoleHoisted] = useState(true);
+  const [roleMentionable, setRoleMentionable] = useState(true);
+  const [rolePos, setRolePos] = useState(10);
+  const [rolePerms, setRolePerms] = useState<number>(PERMISSIONS.SEND_MESSAGES | PERMISSIONS.VIEW_CHANNELS);
+
+  const canManageGuild = hasPermission(myPermissions, PERMISSIONS.MANAGE_GUILD);
+  const canManageRoles = hasPermission(myPermissions, PERMISSIONS.MANAGE_ROLES);
+  const canKick = hasPermission(myPermissions, PERMISSIONS.KICK_MEMBERS);
+
+  useEffect(() => {
+    if (!open || !space) return;
+    setTab(initialTab);
+    setName(space.name);
+    setDesc(space.description);
+    setVanity(space.vanity_slug ?? "");
+    const first = roles[0];
+    if (first) {
+      setSelectedRoleId(first.id);
+      setRoleName(first.name);
+      setRoleColor(rgbHex(first.color_rgb));
+      setRoleHoisted(first.hoisted);
+      setRoleMentionable(first.mentionable);
+      setRolePos(first.position);
+      setRolePerms(first.permissions);
+    } else {
+      setSelectedRoleId(null);
+      setRoleName("New Role");
+      setRoleColor("#5865f2");
+      setRoleHoisted(true);
+      setRoleMentionable(true);
+      setRolePos(10);
+      setRolePerms(PERMISSIONS.VIEW_CHANNELS | PERMISSIONS.SEND_MESSAGES);
+    }
+  }, [open, initialTab, space, roles]);
+
+  const selectRole = (r: GuildRole) => {
+    setSelectedRoleId(r.id);
+    setRoleName(r.name);
+    setRoleColor(rgbHex(r.color_rgb));
+    setRoleHoisted(r.hoisted);
+    setRoleMentionable(r.mentionable);
+    setRolePos(r.position);
+    setRolePerms(r.permissions);
+  };
+
+  const startNewRole = () => {
+    setSelectedRoleId(null);
+    setRoleName("New Role");
+    setRoleColor("#3ba55d");
+    setRoleHoisted(true);
+    setRoleMentionable(true);
+    setRolePos(roles.length * 10 + 10);
+    setRolePerms(PERMISSIONS.VIEW_CHANNELS | PERMISSIONS.SEND_MESSAGES | PERMISSIONS.CREATE_THREADS);
+  };
+
+  const saveRole = async () => {
+    if (!roleName.trim()) return;
+    const saved = await onUpsertRole(
+      selectedRoleId,
+      roleName.trim(),
+      hexToRgbInt(roleColor),
+      roleHoisted,
+      rolePos,
+      rolePerms,
+      roleMentionable
+    );
+    setSelectedRoleId(saved.id);
+    onToast(`Saved role "${saved.name}"`);
+  };
+
+  return (
+    <AnimatePresence>
+      {open && space && (
+        <motion.div
+          key="srv-settings-bg"
+          className="modal-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1, transition: { duration: 0.2, ease: EASE_FLUID } }}
+          exit={{ opacity: 0, transition: TRANSITION_EXIT }}
+          onClick={onClose}
+        >
+          <motion.div
+            className="settings-modal"
+            role="dialog"
+            aria-label="Server Settings"
+            style={{ width: "min(1060px, 92vw)", height: "min(720px, 88vh)" }}
+            initial={{ opacity: 0, scale: 0.95, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.24, ease: EASE_FLUID } }}
+            exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <aside className="settings-nav">
+              <div className="settings-cat" style={{ paddingTop: 6, paddingBottom: 8 }}>
+                {space.name}
+              </div>
+              {(
+                [
+                  { id: "overview", label: "Overview", icon: <Hash size={16} /> },
+                  { id: "roles", label: "Roles", icon: <Shield size={16} /> },
+                  { id: "members", label: "Members", icon: <Users size={16} /> },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  className={`settings-nav-item${tab === item.id ? " active" : ""}`}
+                  style={{ position: "relative" }}
+                  onClick={() => setTab(item.id)}
+                >
+                  {tab === item.id && (
+                    <motion.span
+                      layoutId="srv-settings-nav-pill"
+                      className="row-active-pill"
+                      transition={SPRING_GLIDE}
+                    />
+                  )}
+                  <span style={{ position: "relative", zIndex: 1, display: "flex" }}>{item.icon}</span>
+                  <span style={{ position: "relative", zIndex: 1 }}>{item.label}</span>
+                </button>
+              ))}
+              <div style={{ marginTop: "auto", padding: "12px 0 0" }}>
+                <button
+                  className="settings-nav-item"
+                  style={{ color: "var(--danger)" }}
+                  onClick={async () => {
+                    await onLeaveSpace();
+                    onClose();
+                  }}
+                >
+                  Leave Server
+                </button>
+              </div>
+            </aside>
+
+            <section className="settings-main">
+              <div className="settings-topbar">
+                <span>{tab === "overview" ? "Server Overview" : tab === "roles" ? "Roles & Permissions" : "Members"}</span>
+                <button className="titlebar-btn" onClick={onClose} title="Close (Esc)" aria-label="Close">
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="settings-scroll">
+                <AnimatePresence mode="wait">
+                  {tab === "overview" && (
+                    <motion.div
+                      key="srv-ov"
+                      className="p3-form-stack"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0, transition: { duration: 0.18, ease: EASE_FLUID } }}
+                      exit={{ opacity: 0, y: -6, transition: { duration: 0.1 } }}
+                    >
+                      <label className="p3-field">
+                        <span className="section-kicker">Server Name</span>
+                        <input className="field-input" value={name} disabled={!canManageGuild} onChange={(e) => setName(e.target.value)} />
+                      </label>
+                      <label className="p3-field">
+                        <span className="section-kicker">Description</span>
+                        <textarea className="field-textarea" value={desc} disabled={!canManageGuild} onChange={(e) => setDesc(e.target.value)} />
+                      </label>
+                      <label className="p3-field">
+                        <span className="section-kicker">Vanity Invite Label</span>
+                        <input className="field-input" placeholder="my-guild" value={vanity} disabled={!canManageGuild} onChange={(e) => setVanity(e.target.value)} />
+                      </label>
+                      <div className="settings-card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 13.5 }}>Audio & Server Capabilities</div>
+                          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                            384 kbps Opus audio, animated icons/banners, vanity invites, and unlimited roles enabled by default.
+                          </div>
+                        </div>
+                        <span className="live-pill" style={{ background: "var(--brand)" }}>ACTIVE</span>
+                      </div>
+                      {canManageGuild && (
+                        <div>
+                          <button
+                            className="btn-brand"
+                            onClick={async () => {
+                              await onUpdateSpace(name, desc, vanity.trim() || null);
+                              onToast("Saved server settings!");
+                            }}
+                          >
+                            Save Changes
+                          </button>
+                        </div>
+                      )}
+                    </motion.div>
+                  )}
+
+                  {tab === "roles" && (
+                    <motion.div
+                      key="srv-roles"
+                      className="p3-roles-grid"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0, transition: { duration: 0.18, ease: EASE_FLUID } }}
+                      exit={{ opacity: 0, y: -6, transition: { duration: 0.1 } }}
+                    >
+                      <div className="p3-roles-list">
+                        {canManageRoles && (
+                          <button className="btn-brand" style={{ width: "100%", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }} onClick={startNewRole}>
+                            <Plus size={14} /> Create Role
+                          </button>
+                        )}
+                        {roles
+                          .slice()
+                          .sort((a, b) => b.position - a.position)
+                          .map((r) => (
+                            <button
+                              key={r.id}
+                              className={`p3-role-row${selectedRoleId === r.id ? " active" : ""}`}
+                              onClick={() => selectRole(r)}
+                            >
+                              <span className="p3-role-dot" style={{ background: rgbHex(r.color_rgb) }} />
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{r.name}</span>
+                            </button>
+                          ))}
+                      </div>
+
+                      <div className="p3-form-stack">
+                        <div style={{ display: "flex", gap: 10, alignItems: "flex-end" }}>
+                          <label className="p3-field" style={{ flex: 1 }}>
+                            <span className="section-kicker">Role Name</span>
+                            <input className="field-input" value={roleName} disabled={!canManageRoles} onChange={(e) => setRoleName(e.target.value)} />
+                          </label>
+                          <label className="p3-field" style={{ width: 90 }}>
+                            <span className="section-kicker">Priority</span>
+                            <input className="field-input" type="number" value={rolePos} disabled={!canManageRoles} onChange={(e) => setRolePos(Number(e.target.value))} />
+                          </label>
+                        </div>
+
+                        <div className="p3-field">
+                          <span className="section-kicker">Role Colour</span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            {ROLE_SWATCHES.map((sw) => (
+                              <button
+                                key={sw}
+                                type="button"
+                                disabled={!canManageRoles}
+                                className={`p3-swatch${roleColor.toLowerCase() === sw ? " active" : ""}`}
+                                style={{ background: sw }}
+                                onClick={() => setRoleColor(sw)}
+                              />
+                            ))}
+                            <input
+                              type="color"
+                              disabled={!canManageRoles}
+                              value={roleColor}
+                              onChange={(e) => setRoleColor(e.target.value)}
+                              style={{ width: 30, height: 26, border: "none", background: "none", cursor: "pointer" }}
+                            />
+                          </div>
+                        </div>
+
+                        <div style={{ display: "flex", gap: 16 }}>
+                          <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13 }}>
+                            <input type="checkbox" disabled={!canManageRoles} checked={roleHoisted} onChange={(e) => setRoleHoisted(e.target.checked)} />
+                            Display separately (hoisted)
+                          </label>
+                          <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13 }}>
+                            <input type="checkbox" disabled={!canManageRoles} checked={roleMentionable} onChange={(e) => setRoleMentionable(e.target.checked)} />
+                            Mentionable
+                          </label>
+                        </div>
+
+                        <div className="p3-field">
+                          <span className="section-kicker">Permissions</span>
+                          <div className="p3-perm-list">
+                            {PERMISSION_LIST.map((p) => {
+                              const flag = PERMISSIONS[p.key];
+                              const checked = (BigInt(rolePerms) & BigInt(flag)) === BigInt(flag);
+                              return (
+                                <label key={p.key} className="p3-perm-row">
+                                  <div>
+                                    <div style={{ fontWeight: 600, fontSize: 13 }}>{p.label}</div>
+                                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{p.desc}</div>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    disabled={!canManageRoles}
+                                    checked={checked}
+                                    onChange={() => setRolePerms((prev) => togglePermissionFlag(prev, flag))}
+                                  />
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {canManageRoles && (
+                          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                            {selectedRoleId ? (
+                              <button
+                                className="btn-danger"
+                                onClick={async () => {
+                                  await onDeleteRole(selectedRoleId);
+                                  startNewRole();
+                                  onToast("Deleted role");
+                                }}
+                              >
+                                <Trash2 size={14} /> Delete Role
+                              </button>
+                            ) : (
+                              <span />
+                            )}
+                            <button className="btn-brand" onClick={() => void saveRole()}>
+                              Save Role
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </motion.div>
+                  )}
+
+                  {tab === "members" && (
+                    <motion.div
+                      key="srv-members"
+                      className="p3-form-stack"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0, transition: { duration: 0.18, ease: EASE_FLUID } }}
+                      exit={{ opacity: 0, y: -6, transition: { duration: 0.1 } }}
+                    >
+                      {members.map((m) => {
+                        const p = profiles[m.user_id];
+                        const displayName = m.nickname || p?.display_name || m.user_id.slice(0, 8);
+                        const isOwner = m.user_id === space.owner_id;
+                        return (
+                          <div key={m.user_id} className="settings-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                                <Avatar
+                                  name={displayName}
+                                  seed={m.user_id}
+                                  blobHash={m.space_avatar_blob ?? p?.avatar_blob}
+                                  size={34}
+                                  status={p?.presence ?? "Online"}
+                                />
+                                <div>
+                                  <div style={{ fontWeight: 700, fontSize: 14 }}>
+                                    {displayName} {isOwner && <span className="guild-tag-pill">OWNER</span>}
+                                  </div>
+                                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{p?.handle ?? m.user_id.slice(0, 12)}</div>
+                                </div>
+                              </div>
+                              {canKick && !isOwner && m.user_id !== localUserId && (
+                                <button
+                                  className="btn-danger"
+                                  onClick={async () => {
+                                    await onKickMember(m.user_id);
+                                    onToast(`Kicked ${displayName} & rotated SpaceKey`);
+                                  }}
+                                >
+                                  Kick
+                                </button>
+                              )}
+                            </div>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                              {roles.map((r) => {
+                                const assigned = m.custom_role_ids.includes(r.id);
+                                return (
+                                  <button
+                                    key={r.id}
+                                    type="button"
+                                    disabled={!canManageRoles}
+                                    className={`p3-role-chip${assigned ? " active" : ""}`}
+                                    style={{ borderColor: assigned ? rgbHex(r.color_rgb) : undefined }}
+                                    onClick={() => {
+                                      const next = assigned
+                                        ? m.custom_role_ids.filter((id) => id !== r.id)
+                                        : [...m.custom_role_ids, r.id];
+                                      void onSetMemberRoles(m.user_id, next);
+                                    }}
+                                  >
+                                    <span className="p3-role-dot" style={{ background: rgbHex(r.color_rgb) }} />
+                                    {r.name}
+                                  </button>
+                                );
+                              })}
+                              {roles.length === 0 && (
+                                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                                  No custom roles yet. Create one in the Roles tab.
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            </section>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+};
+
+// Keep icon import used cleanly
+export { UserPlus };

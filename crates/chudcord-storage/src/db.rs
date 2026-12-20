@@ -386,9 +386,16 @@ impl Database {
                 default_voice_channel_id,
             } => {
                 tx.execute(
-                    "INSERT OR IGNORE INTO spaces
+                    "INSERT INTO spaces
                      (space_id, name, description, owner_id, is_dm, dm_peer_id, current_epoch, created_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+                     ON CONFLICT(space_id) DO UPDATE SET
+                        name = excluded.name,
+                        description = excluded.description,
+                        owner_id = excluded.owner_id,
+                        is_dm = excluded.is_dm,
+                        dm_peer_id = COALESCE(excluded.dm_peer_id, spaces.dm_peer_id),
+                        created_at_ms = excluded.created_at_ms",
                     params![
                         event.space_id.0,
                         name,
@@ -710,9 +717,16 @@ impl Database {
                 default_voice_channel_id,
             } => {
                 tx.execute(
-                    "INSERT OR IGNORE INTO spaces
+                    "INSERT INTO spaces
                      (space_id, name, description, owner_id, is_dm, is_group_dm, dm_peer_id, current_epoch, created_at_ms)
-                     VALUES (?1, ?2, 'Encrypted Group DM', ?3, 1, 1, NULL, 1, ?4)",
+                     VALUES (?1, ?2, 'Encrypted Group DM', ?3, 1, 1, NULL, 1, ?4)
+                     ON CONFLICT(space_id) DO UPDATE SET
+                        name = excluded.name,
+                        description = excluded.description,
+                        owner_id = excluded.owner_id,
+                        is_dm = 1,
+                        is_group_dm = 1,
+                        created_at_ms = excluded.created_at_ms",
                     params![event.space_id.0, name, author_hex, ts],
                 )?;
                 tx.execute(
@@ -1085,13 +1099,14 @@ impl Database {
         let now = chrono::Utc::now().timestamp_millis();
         conn.execute(
             "INSERT OR IGNORE INTO spaces
-             (space_id, name, description, owner_id, is_dm, dm_peer_id, current_epoch, created_at_ms)
-             VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7)",
+             (space_id, name, description, owner_id, is_dm, is_group_dm, dm_peer_id, current_epoch, created_at_ms)
+             VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 space_id.0,
                 name,
                 owner_id.to_hex(),
                 if is_dm { 1 } else { 0 },
+                if space_id.is_group_dm() { 1 } else { 0 },
                 dm_peer_id.map(|u| u.to_hex()),
                 epoch as i64,
                 now
@@ -1200,6 +1215,224 @@ impl Database {
             }
         }
         Ok(spaces)
+    }
+
+    pub fn get_space(&self, space_id: &SpaceId) -> StorageResult<Option<Space>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT space_id, name, description, icon_blob, banner_blob, vanity_slug,
+                        owner_id, is_dm, is_group_dm, dm_peer_id, current_epoch, created_at_ms
+                 FROM spaces WHERE space_id = ?1",
+                params![space_id.0],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)? != 0,
+                        r.get::<_, i64>(8)? != 0,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, i64>(10)? as u32,
+                        r.get::<_, i64>(11)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.and_then(
+            |(
+                id,
+                name,
+                description,
+                icon_blob,
+                banner_blob,
+                vanity_slug,
+                owner_hex,
+                is_dm,
+                is_group_dm,
+                dm_peer_hex,
+                current_epoch,
+                created_at_ms,
+            )| {
+                let owner_id = UserId::from_hex(&owner_hex).ok()?;
+                let dm_peer_id = dm_peer_hex.and_then(|h| UserId::from_hex(&h).ok());
+                Some(Space {
+                    id: SpaceId(id),
+                    name,
+                    description,
+                    icon_blob: icon_blob.map(BlobHash),
+                    banner_blob: banner_blob.map(BlobHash),
+                    vanity_slug,
+                    owner_id,
+                    is_dm,
+                    is_group_dm,
+                    dm_peer_id,
+                    current_epoch,
+                    created_at_ms,
+                })
+            },
+        ))
+    }
+
+    pub fn get_member(&self, space_id: &SpaceId, user_id: UserId) -> StorageResult<Option<Member>> {
+        let user_hex = user_id.to_hex();
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT space_id, user_id, role, nickname, space_avatar_blob, space_banner_blob,
+                        space_bio, space_avatar_decoration, space_profile_frame,
+                        x25519_public, endpoint_hint, joined_at_ms
+                 FROM members WHERE space_id = ?1 AND user_id = ?2 AND kicked = 0",
+                params![space_id.0, user_hex],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i32>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<Vec<u8>>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, i64>(11)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            sp,
+            uid_hex,
+            role_int,
+            nickname,
+            space_avatar_blob,
+            space_banner_blob,
+            space_bio,
+            space_avatar_decoration,
+            space_profile_frame,
+            x25519_bytes,
+            endpoint_hint,
+            joined_at_ms,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let mut rstmt = conn.prepare(
+            "SELECT role_id FROM member_guild_roles WHERE space_id = ?1 AND user_id = ?2",
+        )?;
+        let custom_role_ids: Vec<RoleId> = rstmt
+            .query_map(params![space_id.0, uid_hex], |r| Ok(RoleId(r.get(0)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        let role = match role_int {
+            2 => Role::Owner,
+            1 => Role::Admin,
+            _ => Role::Member,
+        };
+        Ok(Some(Member {
+            space_id: SpaceId(sp),
+            user_id,
+            role,
+            nickname,
+            space_avatar_blob: space_avatar_blob.map(BlobHash),
+            space_banner_blob: space_banner_blob.map(BlobHash),
+            space_bio,
+            space_avatar_decoration,
+            space_profile_frame,
+            custom_role_ids,
+            x25519_public: x25519_bytes.and_then(|b| b.try_into().ok()),
+            endpoint_hint,
+            joined_at_ms,
+        }))
+    }
+
+    pub fn is_member_kicked(&self, space_id: &SpaceId, user_id: UserId) -> StorageResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let kicked: Option<i64> = conn
+            .query_row(
+                "SELECT kicked FROM members WHERE space_id = ?1 AND user_id = ?2",
+                params![space_id.0, user_id.to_hex()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(kicked == Some(1))
+    }
+
+    pub fn get_message(&self, message_id: &MessageId) -> StorageResult<Option<ChatMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT message_id, space_id, channel_id, author_id, content, reply_to,
+                        attachments_json, created_at_ms, edited_at_ms, deleted,
+                        pinned, thread_id, poll_id
+                 FROM messages WHERE message_id = ?1",
+                params![message_id.0],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                        r.get::<_, i64>(9)? != 0,
+                        r.get::<_, i64>(10)? != 0,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            id,
+            sp,
+            ch,
+            author_hex,
+            content,
+            reply_to,
+            att_json,
+            created_at_ms,
+            edited_at_ms,
+            deleted,
+            pinned,
+            thread_id,
+            poll_id,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let Ok(author_id) = UserId::from_hex(&author_hex) else {
+            return Ok(None);
+        };
+        let attachments: Vec<AttachmentRef> =
+            serde_json::from_str(&att_json).unwrap_or_default();
+        let (reactions, super_reactions) = Self::load_reactions_locked(&conn, &id)?;
+        Ok(Some(ChatMessage {
+            id: MessageId(id),
+            space_id: SpaceId(sp),
+            channel_id: ChannelId(ch),
+            author_id,
+            content,
+            reply_to: reply_to.map(MessageId),
+            attachments,
+            reactions,
+            super_reactions,
+            pinned,
+            thread_id: thread_id.map(ChannelId),
+            poll_id: poll_id.map(PollId),
+            created_at_ms,
+            edited_at_ms,
+            deleted,
+        }))
     }
 
     pub fn list_channels(&self, space_id: &SpaceId) -> StorageResult<Vec<Channel>> {
@@ -1710,7 +1943,7 @@ impl Database {
                     space_bio, space_avatar_decoration, space_profile_frame,
                     x25519_public, endpoint_hint, joined_at_ms
              FROM members WHERE kicked = 0 AND user_id != ?1
-             ORDER BY joined_at_ms DESC",
+             ORDER BY (x25519_public IS NOT NULL) DESC, (endpoint_hint IS NOT NULL) DESC, joined_at_ms DESC",
         )?;
         let rows = stmt.query_map(params![exclude_user.to_hex()], |r| {
             Ok((
@@ -1728,8 +1961,9 @@ impl Database {
                 r.get::<_, i64>(11)?,
             ))
         })?;
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
+        let mut index_by_uid: std::collections::HashMap<UserId, usize> =
+            std::collections::HashMap::new();
+        let mut out: Vec<Member> = Vec::new();
         for row in rows {
             let (
                 sp,
@@ -1746,28 +1980,37 @@ impl Database {
                 joined_at_ms,
             ) = row?;
             if let Ok(uid) = UserId::from_hex(&user_hex) {
-                if seen.insert(uid) {
-                    let role = match role_int {
-                        2 => Role::Owner,
-                        1 => Role::Admin,
-                        _ => Role::Member,
-                    };
-                    out.push(Member {
-                        space_id: SpaceId(sp),
-                        user_id: uid,
-                        role,
-                        nickname,
-                        space_avatar_blob: space_avatar_blob.map(BlobHash),
-                        space_banner_blob: space_banner_blob.map(BlobHash),
-                        space_bio,
-                        space_avatar_decoration,
-                        space_profile_frame,
-                        custom_role_ids: Vec::new(),
-                        x25519_public: x25519_bytes.and_then(|b| b.try_into().ok()),
-                        endpoint_hint,
-                        joined_at_ms,
-                    });
+                let parsed_pk = x25519_bytes.and_then(|b| b.try_into().ok());
+                if let Some(&idx) = index_by_uid.get(&uid) {
+                    if out[idx].x25519_public.is_none() && parsed_pk.is_some() {
+                        out[idx].x25519_public = parsed_pk;
+                    }
+                    if out[idx].endpoint_hint.is_none() && endpoint_hint.is_some() {
+                        out[idx].endpoint_hint = endpoint_hint;
+                    }
+                    continue;
                 }
+                let role = match role_int {
+                    2 => Role::Owner,
+                    1 => Role::Admin,
+                    _ => Role::Member,
+                };
+                index_by_uid.insert(uid, out.len());
+                out.push(Member {
+                    space_id: SpaceId(sp),
+                    user_id: uid,
+                    role,
+                    nickname,
+                    space_avatar_blob: space_avatar_blob.map(BlobHash),
+                    space_banner_blob: space_banner_blob.map(BlobHash),
+                    space_bio,
+                    space_avatar_decoration,
+                    space_profile_frame,
+                    custom_role_ids: Vec::new(),
+                    x25519_public: parsed_pk,
+                    endpoint_hint,
+                    joined_at_ms,
+                });
             }
         }
         Ok(out)

@@ -45,7 +45,16 @@ pub enum WireRequest {
         initiator_profile: UserProfile,
         initiator_hint: PeerHint,
     },
-    /// Periodic 5s liveness heartbeat + presence + voice state + Peer Exchange (PEX).
+    /// One-way automatic Group DM establishment with sealed SpaceKey!
+    GroupDmInvite {
+        space_id: SpaceId,
+        name: String,
+        sealed_space_key: EncryptedEnvelope,
+        initiator_cert: DeviceCertificate,
+        initiator_profile: UserProfile,
+        initiator_hint: PeerHint,
+        peer_hints: Vec<PeerHint>,
+    },
     MeshHeartbeat {
         user_id: UserId,
         presence: PresenceStatus,
@@ -62,6 +71,8 @@ pub enum WireRequest {
         space_id: SpaceId,
         channel_id: ChannelId,
         user_id: UserId,
+        typing_style: Option<String>,
+        custom_typing_text: Option<String>,
     },
     /// Broadcast voice channel join/leave/mute/screen-share status immediately.
     VoicePresence(VoiceParticipantState),

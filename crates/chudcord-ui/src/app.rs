@@ -1523,6 +1523,7 @@ impl ChudCordApp {
                     self.my_stream_relay_active = is_relay_tree_active;
                     Task::none()
                 }
+                NetEvent::GroupDmInvited { .. } => Task::none(),
                 NetEvent::PeerError { context, error } => {
                     self.toast = Some(format!("{context}: {error}"));
                     Task::none()

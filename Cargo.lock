@@ -1119,6 +1119,7 @@ dependencies = [
  "chudcord-media",
  "chudcord-net",
  "chudcord-storage",
+ "iroh",
  "serde",
  "serde_json",
  "tauri",

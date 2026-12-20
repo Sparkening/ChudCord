@@ -1,13 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
-import type {
-  AppConfig,
-  BootstrapState,
-  Channel,
-  ChannelKind,
-  ChatMessage,
-  Space,
-  SpaceSnapshot,
-  UserProfile,
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  PERMISSIONS,
+  type AppConfig,
+  type BootstrapState,
+  type Channel,
+  type ChannelKind,
+  type ChatMessage,
+  type GuildRole,
+  type Poll,
+  type PollOption,
+  type PresenceEventPayload,
+  type Space,
+  type SpaceMemberProfile,
+  type SpaceSnapshot,
+  type SpaceSyncedPayload,
+  type TypingEventPayload,
+  type UserProfile,
 } from "./types";
 
 export function isTauri(): boolean {
@@ -494,6 +503,30 @@ function buildBrowserPreviewState(): {
         "c-rel": [],
         "c-media": [],
       },
+      polls: {
+        "c-gen": [
+          {
+            id: "poll-demo-1",
+            space_id: "sp-hq",
+            channel_id: "c-gen",
+            message_id: "m-4",
+            question: "Which codec profile should we benchmark next?",
+            options: [
+              { text: "Opus 384 kbps Stereo", emoji: "🎧" },
+              { text: "4K60 Tile-Delta SIMD", emoji: "🖥️" },
+              { text: "Resumable 1 GB+ Chunks", emoji: "📦" },
+            ],
+            allow_multiselect: false,
+            expires_at_ms: now + 86400000,
+            closed: false,
+            created_at_ms: now - 300000,
+            votes: { "0": [me, fynn], "1": [kotti] },
+          },
+        ],
+        "c-rel": [],
+        "c-media": [],
+      },
+      my_permissions: PERMISSIONS.ADMINISTRATOR,
     },
     "dm-fynn": {
       roles: [],
@@ -567,8 +600,15 @@ function buildBrowserPreviewState(): {
         ],
       },
       pinned_messages: { "dm-c-fynn": [] },
+      polls: { "dm-c-fynn": [] },
+      my_permissions: PERMISSIONS.DEFAULT_MEMBER_PERMISSIONS | PERMISSIONS.MANAGE_MESSAGES,
     },
   };
+
+  // Attach poll_id to demo poll starter message
+  if (snapshots["sp-hq"]?.messages["c-gen"]?.[3]) {
+    snapshots["sp-hq"].messages["c-gen"][3].poll_id = "poll-demo-1";
+  }
 
   // Provide minimal snapshot for other guilds/DMs so clicking them works smoothly
   for (const sp of spaces) {
@@ -611,6 +651,8 @@ function buildBrowserPreviewState(): {
           [`ch-${sp.id}-gen`]: [],
         },
         pinned_messages: { [`ch-${sp.id}-gen`]: [] },
+        polls: { [`ch-${sp.id}-gen`]: [] },
+        my_permissions: PERMISSIONS.ADMINISTRATOR,
       };
     }
   }
@@ -784,17 +826,28 @@ export async function apiToggleReaction(
   }
 }
 
-export async function apiCreateSpace(name: string, description: string): Promise<Space> {
-  if (isTauri()) return invoke<Space>("create_space_local", { name, description });
+export async function apiCreateSpace(
+  name: string,
+  description: string,
+  vanitySlug?: string | null
+): Promise<Space> {
+  if (isTauri()) {
+    return invoke<Space>("create_space_local", {
+      name,
+      description,
+      vanitySlug: vanitySlug?.trim() || null,
+    });
+  }
   const store = getPreviewStore();
   const id = `sp-${Date.now()}`;
+  const slug = vanitySlug?.trim().toLowerCase().replace(/\s+/g, "-") || null;
   const sp: Space = {
     id,
     name: name.trim(),
     description: description.trim(),
     icon_blob: null,
     banner_blob: null,
-    vanity_slug: null,
+    vanity_slug: slug,
     owner_id: store.bootstrap.user_id,
     is_dm: false,
     is_group_dm: false,
@@ -805,32 +858,126 @@ export async function apiCreateSpace(name: string, description: string): Promise
   };
   store.bootstrap.spaces.push(sp);
   store.snapshots[id] = {
-    roles: [],
+    roles: [
+      {
+        id: `r-${id}-founders`,
+        space_id: id,
+        name: "Founders",
+        color_rgb: 0x5865f2,
+        hoisted: true,
+        position: 100,
+        permissions: PERMISSIONS.ADMINISTRATOR,
+        mentionable: true,
+      },
+    ],
     channels: [
-      { id: `c-${id}-g`, space_id: id, name: "general", topic: description, kind: "Text", position: 0, category_id: "cat-text", parent_channel_id: null, bitrate_kbps: 96 },
-      { id: `c-${id}-v`, space_id: id, name: "Lounge", topic: "Voice", kind: "Voice", position: 0, category_id: "cat-voice", parent_channel_id: null, bitrate_kbps: 384 },
+      { id: `c-${id}-g`, space_id: id, name: "general", topic: description, kind: "Text", position: 0, category_id: null, parent_channel_id: null, bitrate_kbps: 96 },
+      { id: `c-${id}-v`, space_id: id, name: "Lounge", topic: "Voice", kind: "Voice", position: 1, category_id: null, parent_channel_id: null, bitrate_kbps: 384 },
     ],
     members: [
-      { space_id: id, user_id: store.bootstrap.user_id, role: "Owner", nickname: null, space_avatar_blob: null, space_banner_blob: null, space_bio: null, space_avatar_decoration: null, space_profile_frame: null, custom_role_ids: [], x25519_public: null, endpoint_hint: null, joined_at_ms: Date.now() },
+      { space_id: id, user_id: store.bootstrap.user_id, role: "Owner", nickname: null, space_avatar_blob: null, space_banner_blob: null, space_bio: null, space_avatar_decoration: null, space_profile_frame: null, custom_role_ids: [`r-${id}-founders`], x25519_public: null, endpoint_hint: null, joined_at_ms: Date.now() },
     ],
     messages: { [`c-${id}-g`]: [] },
     pinned_messages: { [`c-${id}-g`]: [] },
+    polls: { [`c-${id}-g`]: [] },
+    my_permissions: PERMISSIONS.ADMINISTRATOR,
   };
   return structuredClone(sp);
+}
+
+export async function apiUpdateSpace(
+  spaceId: string,
+  name: string,
+  description: string,
+  vanitySlug: string | null
+): Promise<Space> {
+  if (isTauri()) {
+    return invoke<Space>("update_space", {
+      spaceId,
+      name,
+      description,
+      vanitySlug,
+      iconBlob: null,
+      bannerBlob: null,
+    });
+  }
+  const store = getPreviewStore();
+  const sp = store.bootstrap.spaces.find((s) => s.id === spaceId);
+  if (!sp) throw new Error("Space not found");
+  sp.name = name.trim();
+  sp.description = description.trim();
+  sp.vanity_slug = vanitySlug?.trim().toLowerCase().replace(/\s+/g, "-") || null;
+  return structuredClone(sp);
+}
+
+export async function apiLeaveSpace(spaceId: string): Promise<void> {
+  if (isTauri()) return invoke("leave_space", { spaceId });
+  const store = getPreviewStore();
+  store.bootstrap.spaces = store.bootstrap.spaces.filter((s) => s.id !== spaceId);
+  delete store.snapshots[spaceId];
+}
+
+export async function apiGenerateInviteTicket(
+  spaceId: string,
+  vanitySlug?: string | null
+): Promise<string> {
+  if (isTauri()) {
+    return invoke<string>("generate_invite_ticket", {
+      spaceId,
+      vanitySlug: vanitySlug ?? null,
+    });
+  }
+  const store = getPreviewStore();
+  const sp = store.bootstrap.spaces.find((s) => s.id === spaceId);
+  if (!sp) throw new Error("Space not found");
+  if (vanitySlug !== undefined) {
+    sp.vanity_slug = vanitySlug?.trim().toLowerCase().replace(/\s+/g, "-") || null;
+  }
+  const payload = btoa(
+    JSON.stringify({
+      version: 1,
+      space_id: sp.id,
+      space_name: sp.name,
+      vanity_slug: sp.vanity_slug,
+    })
+  ).replace(/=+$/g, "");
+  return `chudcord://invite/${payload}`;
+}
+
+export async function apiJoinSpaceByTicket(rawTicket: string): Promise<Space> {
+  if (isTauri()) return invoke<Space>("join_space_by_ticket", { rawTicket });
+  if (!rawTicket.trim().startsWith("chudcord://invite/")) {
+    throw new Error("Invite must start with chudcord://invite/");
+  }
+  const body = rawTicket.trim().slice("chudcord://invite/".length);
+  let name = "Joined P2P Guild";
+  let slug: string | null = null;
+  try {
+    const parsed = JSON.parse(atob(body));
+    if (parsed.space_name) name = parsed.space_name;
+    if (parsed.vanity_slug) slug = parsed.vanity_slug;
+  } catch {
+    if (body) name = body.slice(0, 24);
+  }
+  return apiCreateSpace(name, "Joined via P2P invite ticket", slug);
 }
 
 export async function apiCreateChannel(
   spaceId: string,
   name: string,
   kind: ChannelKind,
-  categoryId: string | null
+  categoryId: string | null,
+  topic?: string,
+  bitrateKbps?: number
 ): Promise<Channel> {
   if (isTauri()) {
     return invoke<Channel>("create_channel_local", {
       spaceId,
       name,
       kind: kind.toLowerCase(),
+      topic: topic ?? "",
       categoryId,
+      bitrateKbps: bitrateKbps ?? (kind === "Voice" ? 384 : 96),
     });
   }
   const store = getPreviewStore();
@@ -838,19 +985,455 @@ export async function apiCreateChannel(
     id: `c-${Date.now()}`,
     space_id: spaceId,
     name: name.trim(),
-    topic: "",
+    topic: topic ?? "",
     kind,
     position: 99,
     category_id: categoryId,
     parent_channel_id: null,
-    bitrate_kbps: kind === "Voice" ? 384 : 96,
+    bitrate_kbps: bitrateKbps ?? (kind === "Voice" ? 384 : 96),
   };
   const snap = store.snapshots[spaceId];
   if (snap) {
     snap.channels.push(ch);
     snap.messages[ch.id] = [];
+    snap.pinned_messages[ch.id] = [];
+    if (!snap.polls) snap.polls = {};
+    snap.polls[ch.id] = [];
   }
   return structuredClone(ch);
+}
+
+export async function apiUpdateChannel(
+  spaceId: string,
+  channelId: string,
+  name: string,
+  topic: string,
+  categoryId: string | null,
+  position: number,
+  bitrateKbps: number
+): Promise<Channel> {
+  if (isTauri()) {
+    return invoke<Channel>("update_channel", {
+      spaceId,
+      channelId,
+      name,
+      topic,
+      categoryId,
+      position,
+      bitrateKbps,
+    });
+  }
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  const ch = snap?.channels.find((c) => c.id === channelId);
+  if (!ch) throw new Error("Channel not found");
+  ch.name = name.trim();
+  ch.topic = topic.trim();
+  ch.category_id = categoryId;
+  ch.position = position;
+  ch.bitrate_kbps = bitrateKbps;
+  return structuredClone(ch);
+}
+
+export async function apiDeleteChannel(spaceId: string, channelId: string): Promise<void> {
+  if (isTauri()) return invoke("delete_channel", { spaceId, channelId });
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  if (!snap) return;
+  snap.channels = snap.channels.filter((c) => c.id !== channelId);
+}
+
+export async function apiCreateThread(
+  spaceId: string,
+  parentChannelId: string,
+  starterMessageId: string | null,
+  name: string
+): Promise<Channel> {
+  if (isTauri()) {
+    return invoke<Channel>("create_thread", {
+      spaceId,
+      parentChannelId,
+      starterMessageId,
+      name,
+    });
+  }
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  const thread: Channel = {
+    id: `th-${Date.now()}`,
+    space_id: spaceId,
+    name: name.trim(),
+    topic: "",
+    kind: "Thread",
+    position: 0,
+    category_id: null,
+    parent_channel_id: parentChannelId,
+    bitrate_kbps: 96,
+  };
+  if (snap) {
+    snap.channels.push(thread);
+    snap.messages[thread.id] = [];
+    snap.pinned_messages[thread.id] = [];
+    if (!snap.polls) snap.polls = {};
+    snap.polls[thread.id] = [];
+    if (starterMessageId) {
+      const parentList = snap.messages[parentChannelId] ?? [];
+      const starter = parentList.find((m) => m.id === starterMessageId);
+      if (starter) starter.thread_id = thread.id;
+    }
+  }
+  return structuredClone(thread);
+}
+
+export async function apiEditMessage(
+  spaceId: string,
+  messageId: string,
+  newContent: string
+): Promise<void> {
+  if (isTauri()) return invoke("edit_message", { spaceId, messageId, newContent });
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  if (!snap) return;
+  for (const list of Object.values(snap.messages)) {
+    const found = list.find((m) => m.id === messageId);
+    if (found) {
+      found.content = newContent.trim();
+      found.edited_at_ms = Date.now();
+      return;
+    }
+  }
+}
+
+export async function apiDeleteMessage(spaceId: string, messageId: string): Promise<void> {
+  if (isTauri()) return invoke("delete_message", { spaceId, messageId });
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  if (!snap) return;
+  for (const [cid, list] of Object.entries(snap.messages)) {
+    snap.messages[cid] = list.filter((m) => m.id !== messageId);
+  }
+  for (const [cid, list] of Object.entries(snap.pinned_messages)) {
+    snap.pinned_messages[cid] = list.filter((m) => m.id !== messageId);
+  }
+}
+
+export async function apiTogglePinMessage(
+  spaceId: string,
+  messageId: string,
+  pinned: boolean
+): Promise<void> {
+  if (isTauri()) return invoke("toggle_pin_message", { spaceId, messageId, pinned });
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  if (!snap) return;
+  for (const [cid, list] of Object.entries(snap.messages)) {
+    const found = list.find((m) => m.id === messageId);
+    if (found) {
+      found.pinned = pinned;
+      const pins = (snap.pinned_messages[cid] ?? []).filter((m) => m.id !== messageId);
+      if (pinned) pins.unshift(structuredClone(found));
+      snap.pinned_messages[cid] = pins;
+      return;
+    }
+  }
+}
+
+export async function apiCreatePoll(
+  spaceId: string,
+  channelId: string,
+  question: string,
+  options: PollOption[],
+  allowMultiselect: boolean,
+  durationHours: number | null
+): Promise<Poll> {
+  if (isTauri()) {
+    return invoke<Poll>("create_poll", {
+      spaceId,
+      channelId,
+      question,
+      options,
+      allowMultiselect,
+      durationHours,
+    });
+  }
+  const store = getPreviewStore();
+  const msg = await apiSendMessage(spaceId, channelId, `**Poll:** ${question.trim()}`, null);
+  const poll: Poll = {
+    id: `poll-${Date.now()}`,
+    space_id: spaceId,
+    channel_id: channelId,
+    message_id: msg.id,
+    question: question.trim(),
+    options,
+    allow_multiselect: allowMultiselect,
+    expires_at_ms: durationHours ? Date.now() + durationHours * 3600000 : null,
+    closed: false,
+    created_at_ms: Date.now(),
+    votes: {},
+  };
+  const snap = store.snapshots[spaceId];
+  if (snap) {
+    if (!snap.polls) snap.polls = {};
+    snap.polls[channelId] = [...(snap.polls[channelId] ?? []), poll];
+    const m = (snap.messages[channelId] ?? []).find((x) => x.id === msg.id);
+    if (m) m.poll_id = poll.id;
+  }
+  return structuredClone(poll);
+}
+
+export async function apiVotePoll(
+  spaceId: string,
+  pollId: string,
+  optionIndices: number[]
+): Promise<void> {
+  if (isTauri()) return invoke("vote_poll", { spaceId, pollId, optionIndices });
+  const store = getPreviewStore();
+  const me = store.bootstrap.user_id;
+  const snap = store.snapshots[spaceId];
+  if (!snap?.polls) return;
+  for (const list of Object.values(snap.polls)) {
+    const p = list.find((x) => x.id === pollId);
+    if (p) {
+      for (const k of Object.keys(p.votes)) {
+        p.votes[k] = (p.votes[k] ?? []).filter((u) => u !== me);
+        if (p.votes[k].length === 0) delete p.votes[k];
+      }
+      for (const idx of optionIndices) {
+        const key = String(idx);
+        p.votes[key] = [...(p.votes[key] ?? []), me];
+      }
+      return;
+    }
+  }
+}
+
+export async function apiSendTyping(spaceId: string, channelId: string): Promise<void> {
+  if (isTauri()) return invoke("send_typing", { spaceId, channelId });
+}
+
+export async function apiUpsertGuildRole(
+  spaceId: string,
+  roleId: string | null,
+  name: string,
+  colorRgb: number,
+  hoisted: boolean,
+  position: number,
+  permissionsMask: number,
+  mentionable: boolean
+): Promise<GuildRole> {
+  if (isTauri()) {
+    return invoke<GuildRole>("upsert_guild_role", {
+      spaceId,
+      roleId,
+      name,
+      colorRgb,
+      hoisted,
+      position,
+      permissionsMask,
+      mentionable,
+    });
+  }
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  const role: GuildRole = {
+    id: roleId || `r-${Date.now()}`,
+    space_id: spaceId,
+    name: name.trim(),
+    color_rgb: colorRgb & 0xffffff,
+    hoisted,
+    position,
+    permissions: permissionsMask,
+    mentionable,
+  };
+  if (snap) {
+    const idx = snap.roles.findIndex((r) => r.id === role.id);
+    if (idx >= 0) snap.roles[idx] = role;
+    else snap.roles.push(role);
+  }
+  return structuredClone(role);
+}
+
+export async function apiDeleteGuildRole(spaceId: string, roleId: string): Promise<void> {
+  if (isTauri()) return invoke("delete_guild_role", { spaceId, roleId });
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  if (!snap) return;
+  snap.roles = snap.roles.filter((r) => r.id !== roleId);
+  for (const m of snap.members) {
+    m.custom_role_ids = m.custom_role_ids.filter((id) => id !== roleId);
+  }
+}
+
+export async function apiSetMemberGuildRoles(
+  spaceId: string,
+  targetUserId: string,
+  roleIds: string[]
+): Promise<void> {
+  if (isTauri()) {
+    return invoke("set_member_guild_roles", { spaceId, targetUserId, roleIds });
+  }
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  const member = snap?.members.find((m) => m.user_id === targetUserId);
+  if (member) member.custom_role_ids = [...roleIds];
+}
+
+export async function apiKickMember(spaceId: string, targetUserId: string): Promise<void> {
+  if (isTauri()) return invoke("kick_member", { spaceId, targetUserId });
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  if (!snap) return;
+  snap.members = snap.members.filter((m) => m.user_id !== targetUserId);
+}
+
+export async function apiGenerateFriendTicket(): Promise<string> {
+  if (isTauri()) return invoke<string>("generate_friend_ticket");
+  const store = getPreviewStore();
+  const payload = btoa(
+    JSON.stringify({
+      version: 1,
+      user_id: store.bootstrap.user_id,
+      display_name: store.bootstrap.profile.display_name,
+    })
+  ).replace(/=+$/g, "");
+  return `chudcord://user/${payload}`;
+}
+
+export async function apiAddFriendByTicket(rawTicket: string): Promise<Space> {
+  if (isTauri()) return invoke<Space>("add_friend_by_ticket", { rawTicket });
+  if (!rawTicket.trim().startsWith("chudcord://user/")) {
+    throw new Error("Friend ticket must start with chudcord://user/");
+  }
+  const store = getPreviewStore();
+  const id = `dm-${Date.now()}`;
+  const peerId = `peer-${Date.now()}`;
+  store.bootstrap.profiles[peerId] = {
+    ...store.bootstrap.profile,
+    user_id: peerId,
+    display_name: "New P2P Friend",
+    handle: `peer_${String(Date.now()).slice(-4)}`,
+    custom_status_text: "",
+    presence: "Online",
+  };
+  const dm: Space = {
+    id,
+    name: "New P2P Friend",
+    description: "End-to-end encrypted direct message",
+    icon_blob: null,
+    banner_blob: null,
+    vanity_slug: null,
+    owner_id: store.bootstrap.user_id,
+    is_dm: true,
+    is_group_dm: false,
+    dm_peer_id: peerId,
+    current_epoch: 1,
+    created_at_ms: Date.now(),
+  };
+  store.bootstrap.spaces.push(dm);
+  store.snapshots[id] = {
+    roles: [],
+    channels: [{ id: `ch-${id}`, space_id: id, name: dm.name, topic: dm.description, kind: "Text", position: 0, category_id: null, parent_channel_id: null, bitrate_kbps: 96 }],
+    members: [
+      { space_id: id, user_id: store.bootstrap.user_id, role: "Owner", nickname: null, space_avatar_blob: null, space_banner_blob: null, space_bio: null, space_avatar_decoration: null, space_profile_frame: null, custom_role_ids: [], x25519_public: null, endpoint_hint: null, joined_at_ms: Date.now() },
+      { space_id: id, user_id: peerId, role: "Member", nickname: null, space_avatar_blob: null, space_banner_blob: null, space_bio: null, space_avatar_decoration: null, space_profile_frame: null, custom_role_ids: [], x25519_public: null, endpoint_hint: null, joined_at_ms: Date.now() },
+    ],
+    messages: { [`ch-${id}`]: [] },
+    pinned_messages: { [`ch-${id}`]: [] },
+    polls: { [`ch-${id}`]: [] },
+    my_permissions: PERMISSIONS.DEFAULT_MEMBER_PERMISSIONS | PERMISSIONS.MANAGE_MESSAGES,
+  };
+  return structuredClone(dm);
+}
+
+export async function apiStartDmWithUser(targetUserId: string): Promise<Space> {
+  if (isTauri()) return invoke<Space>("start_dm_with_user", { targetUserId });
+  const store = getPreviewStore();
+  const existing = store.bootstrap.spaces.find(
+    (s) => s.is_dm && !s.is_group_dm && s.dm_peer_id === targetUserId
+  );
+  if (existing) return structuredClone(existing);
+  const peer = store.bootstrap.profiles[targetUserId];
+  const id = `dm-${targetUserId}`;
+  const dm: Space = {
+    id,
+    name: peer?.display_name ?? "Direct Message",
+    description: "End-to-end encrypted direct message",
+    icon_blob: null,
+    banner_blob: null,
+    vanity_slug: null,
+    owner_id: store.bootstrap.user_id,
+    is_dm: true,
+    is_group_dm: false,
+    dm_peer_id: targetUserId,
+    current_epoch: 1,
+    created_at_ms: Date.now(),
+  };
+  store.bootstrap.spaces.push(dm);
+  store.snapshots[id] = {
+    roles: [],
+    channels: [{ id: `ch-${id}`, space_id: id, name: dm.name, topic: dm.description, kind: "Text", position: 0, category_id: null, parent_channel_id: null, bitrate_kbps: 96 }],
+    members: [
+      { space_id: id, user_id: store.bootstrap.user_id, role: "Owner", nickname: null, space_avatar_blob: null, space_banner_blob: null, space_bio: null, space_avatar_decoration: null, space_profile_frame: null, custom_role_ids: [], x25519_public: null, endpoint_hint: null, joined_at_ms: Date.now() },
+      { space_id: id, user_id: targetUserId, role: "Member", nickname: null, space_avatar_blob: null, space_banner_blob: null, space_bio: null, space_avatar_decoration: null, space_profile_frame: null, custom_role_ids: [], x25519_public: null, endpoint_hint: null, joined_at_ms: Date.now() },
+    ],
+    messages: { [`ch-${id}`]: [] },
+    pinned_messages: { [`ch-${id}`]: [] },
+    polls: { [`ch-${id}`]: [] },
+    my_permissions: PERMISSIONS.DEFAULT_MEMBER_PERMISSIONS | PERMISSIONS.MANAGE_MESSAGES,
+  };
+  return structuredClone(dm);
+}
+
+export async function apiCreateGroupDm(name: string, memberUserIds: string[]): Promise<Space> {
+  if (isTauri()) return invoke<Space>("create_group_dm", { name, memberUserIds });
+  const store = getPreviewStore();
+  const id = `gdm-${Date.now()}`;
+  const sp: Space = {
+    id,
+    name: name.trim() || "Group DM",
+    description: "Encrypted Group DM",
+    icon_blob: null,
+    banner_blob: null,
+    vanity_slug: null,
+    owner_id: store.bootstrap.user_id,
+    is_dm: true,
+    is_group_dm: true,
+    dm_peer_id: null,
+    current_epoch: 1,
+    created_at_ms: Date.now(),
+    member_count: memberUserIds.length + 1,
+  };
+  store.bootstrap.spaces.push(sp);
+  store.snapshots[id] = {
+    roles: [],
+    channels: [
+      { id: `ch-${id}-txt`, space_id: id, name: "group-dm", topic: "End-to-end encrypted group conversation", kind: "Text", position: 0, category_id: null, parent_channel_id: null, bitrate_kbps: 96 },
+      { id: `ch-${id}-vc`, space_id: id, name: "Group Call", topic: "384 kbps Opus voice", kind: "Voice", position: 1, category_id: null, parent_channel_id: null, bitrate_kbps: 384 },
+    ],
+    members: [
+      store.bootstrap.user_id,
+      ...memberUserIds,
+    ].map((uid, idx) => ({
+      space_id: id,
+      user_id: uid,
+      role: idx === 0 ? "Owner" : "Member",
+      nickname: null,
+      space_avatar_blob: null,
+      space_banner_blob: null,
+      space_bio: null,
+      space_avatar_decoration: null,
+      space_profile_frame: null,
+      custom_role_ids: [],
+      x25519_public: null,
+      endpoint_hint: null,
+      joined_at_ms: Date.now(),
+    })),
+    messages: { [`ch-${id}-txt`]: [] },
+    pinned_messages: { [`ch-${id}-txt`]: [] },
+    polls: { [`ch-${id}-txt`]: [] },
+    my_permissions: PERMISSIONS.DEFAULT_MEMBER_PERMISSIONS | PERMISSIONS.MANAGE_MESSAGES,
+  };
+  return structuredClone(sp);
 }
 
 export async function apiUpdateProfile(profile: UserProfile): Promise<UserProfile> {
@@ -861,9 +1444,70 @@ export async function apiUpdateProfile(profile: UserProfile): Promise<UserProfil
   return structuredClone(profile);
 }
 
+export async function apiUpdateSpaceMemberProfile(
+  spaceId: string,
+  memberProfile: SpaceMemberProfile
+): Promise<void> {
+  if (isTauri()) {
+    return invoke("update_space_member_profile", { spaceId, memberProfile });
+  }
+  const store = getPreviewStore();
+  const snap = store.snapshots[spaceId];
+  const me = snap?.members.find((m) => m.user_id === store.bootstrap.user_id);
+  if (me) {
+    me.nickname = memberProfile.nickname;
+    me.space_avatar_blob = memberProfile.avatar_blob;
+    me.space_banner_blob = memberProfile.banner_blob;
+    me.space_bio = memberProfile.bio;
+    me.space_avatar_decoration = memberProfile.avatar_decoration;
+    me.space_profile_frame = memberProfile.profile_frame;
+  }
+}
+
 export async function apiUpdateConfig(config: AppConfig): Promise<AppConfig> {
   if (isTauri()) return invoke<AppConfig>("update_config_local", { config });
   const store = getPreviewStore();
   store.bootstrap.config = structuredClone(config);
   return structuredClone(config);
+}
+
+export async function apiSyncNow(): Promise<void> {
+  if (isTauri()) return invoke("sync_now");
+}
+
+export interface BackendEventHandlers {
+  onNodeOnline?: (payload: { endpoint_id: string; relay_url: string | null }) => void;
+  onSpaceSynced?: (payload: SpaceSyncedPayload) => void;
+  onDmReceived?: (payload: SpaceSyncedPayload) => void;
+  onTyping?: (payload: TypingEventPayload) => void;
+  onPresence?: (payload: PresenceEventPayload) => void;
+  onPeerError?: (payload: { context: string; error: string }) => void;
+}
+
+export function subscribeToBackendEvents(handlers: BackendEventHandlers): () => void {
+  if (!isTauri()) return () => {};
+  const listeners: Promise<UnlistenFn>[] = [];
+  if (handlers.onNodeOnline) {
+    listeners.push(listen("chudcord://node-online", (e) => handlers.onNodeOnline?.(e.payload as { endpoint_id: string; relay_url: string | null })));
+  }
+  if (handlers.onSpaceSynced) {
+    listeners.push(listen("chudcord://space-synced", (e) => handlers.onSpaceSynced?.(e.payload as SpaceSyncedPayload)));
+  }
+  if (handlers.onDmReceived) {
+    listeners.push(listen("chudcord://dm-received", (e) => handlers.onDmReceived?.(e.payload as SpaceSyncedPayload)));
+  }
+  if (handlers.onTyping) {
+    listeners.push(listen("chudcord://typing", (e) => handlers.onTyping?.(e.payload as TypingEventPayload)));
+  }
+  if (handlers.onPresence) {
+    listeners.push(listen("chudcord://presence", (e) => handlers.onPresence?.(e.payload as PresenceEventPayload)));
+  }
+  if (handlers.onPeerError) {
+    listeners.push(listen("chudcord://peer-error", (e) => handlers.onPeerError?.(e.payload as { context: string; error: string })));
+  }
+  return () => {
+    for (const p of listeners) {
+      void p.then((unlisten) => unlisten());
+    }
+  };
 }

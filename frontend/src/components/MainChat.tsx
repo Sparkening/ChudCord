@@ -2,11 +2,13 @@ import React, { useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  BarChart3,
   Copy,
   Hash,
   ImagePlus,
   MessageSquare,
   MoreHorizontal,
+  Pencil,
   Pin,
   PlusCircle,
   Radio,
@@ -14,6 +16,7 @@ import {
   Search,
   Send,
   Smile,
+  Trash2,
   Users,
   X,
   Zap,
@@ -22,13 +25,17 @@ import { formatDateDivider, formatTime, rgbHex } from "../lib/bridge";
 import { displayNameClass } from "../lib/customization";
 import { EASE_FLUID, TRANSITION_EXIT } from "../lib/motion";
 import { Avatar } from "./Avatar";
-import type {
-  Channel,
-  ChatMessage,
-  ContextMenuItem,
-  GuildRole,
-  Member,
-  UserProfile,
+import {
+  PERMISSIONS,
+  hasPermission,
+  type Channel,
+  type ChatMessage,
+  type ContextMenuItem,
+  type GuildRole,
+  type Member,
+  type Poll,
+  type TypingPeerState,
+  type UserProfile,
 } from "../lib/types";
 
 const MAX_MSG_CHARS = 8000;
@@ -38,16 +45,26 @@ interface MainChatProps {
   channel: Channel | null;
   messages: ChatMessage[];
   pinnedMessages: ChatMessage[];
+  polls: Poll[];
   members: Member[];
   roles: GuildRole[];
   profiles: Record<string, UserProfile>;
   localUserId: string;
+  myPermissions: number;
+  typingPeers: TypingPeerState[];
   showMemberList: boolean;
   compactMode: boolean;
   isDm: boolean;
   dmAvatarSeed?: string | null;
   onToggleMemberList: () => void;
   onSendMessage: (content: string, replyTo: string | null) => Promise<void>;
+  onEditMessage: (messageId: string, newContent: string) => Promise<void>;
+  onDeleteMessage: (messageId: string) => Promise<void>;
+  onTogglePin: (messageId: string, pinned: boolean) => Promise<void>;
+  onCreateThread: (starterMessageId: string | null, name: string) => Promise<void>;
+  onOpenCreatePoll: () => void;
+  onVotePoll: (pollId: string, optionIndices: number[]) => Promise<void>;
+  onTyping: () => void;
   onToggleReaction: (messageId: string, emoji: string, isSuper: boolean) => Promise<void>;
   onContextMenu: (e: React.MouseEvent, items: ContextMenuItem[]) => void;
   onToast: (msg: string) => void;
@@ -167,27 +184,52 @@ export const MainChat: React.FC<MainChatProps> = ({
   channel,
   messages,
   pinnedMessages,
+  polls,
   members,
   roles,
   profiles,
   localUserId,
+  myPermissions,
+  typingPeers,
   showMemberList,
   compactMode,
   isDm,
   dmAvatarSeed,
   onToggleMemberList,
   onSendMessage,
+  onEditMessage,
+  onDeleteMessage,
+  onTogglePin,
+  onCreateThread,
+  onOpenCreatePoll,
+  onVotePoll,
+  onTyping,
   onToggleReaction,
   onContextMenu,
   onToast,
 }) => {
   const [draft, setDraft] = useState("");
   const [replyTarget, setReplyTarget] = useState<ChatMessage | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
   const [showPins, setShowPins] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [poppedRx, setPoppedRx] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lastTypingSentRef = useRef<number>(0);
   const localProfile = profiles[localUserId];
+  const canManageMessages = hasPermission(myPermissions, PERMISSIONS.MANAGE_MESSAGES);
+  const canCreateThreads = hasPermission(myPermissions, PERMISSIONS.CREATE_THREADS);
+  const canSendMessages = hasPermission(myPermissions, PERMISSIONS.SEND_MESSAGES);
+
+  const memberByUserId = useMemo(
+    () => new Map(members.map((m) => [m.user_id, m])),
+    [members]
+  );
+  const pollByMessageId = useMemo(
+    () => new Map(polls.map((p) => [p.message_id, p])),
+    [polls]
+  );
 
   const handleToggleRxWithPop = (messageId: string, emoji: string, isSuper: boolean) => {
     const key = `${messageId}-${isSuper ? "s" : "n"}-${emoji}`;
@@ -407,12 +449,19 @@ export const MainChat: React.FC<MainChatProps> = ({
                     prev.author_id === msg.author_id &&
                     msg.created_at_ms - prev.created_at_ms < 5 * 60 * 1000;
                   const author = profiles[msg.author_id];
-                  const authorName = author?.display_name ?? msg.author_id.slice(0, 8);
+                  const member = memberByUserId.get(msg.author_id);
+                  const authorName = member?.nickname || author?.display_name || msg.author_id.slice(0, 8);
+                  const authorAvatarBlob = member?.space_avatar_blob ?? author?.avatar_blob;
+                  const authorDecoration = member?.space_avatar_decoration ?? author?.avatar_decoration;
                   const dnCls = displayNameClass(author?.display_name_style);
                   const roleColor = memberRoleColor.get(msg.author_id);
                   const replyMsg = msg.reply_to ? msgById.get(msg.reply_to) : null;
+                  const poll = pollByMessageId.get(msg.id);
                   const rxEntries = Object.entries(msg.reactions ?? {});
                   const superEntries = Object.entries(msg.super_reactions ?? {});
+                  const isOwn = msg.author_id === localUserId;
+                  const canDelete = isOwn || canManageMessages;
+                  const isEditing = editingMsgId === msg.id;
 
                   return (
                     <div
@@ -434,10 +483,36 @@ export const MainChat: React.FC<MainChatProps> = ({
                       )}
                       <div
                         className={`msg-row${!grouped && !compactMode ? " cozy-first" : ""}${compactMode ? " compact" : ""}`}
-                        onContextMenu={(e) =>
-                          onContextMenu(e, [
+                        onContextMenu={(e) => {
+                          const items: ContextMenuItem[] = [
                             { label: "Reply", onClick: () => setReplyTarget(msg) },
                             { label: "Add Super Reaction ⚡", onClick: () => handleToggleRxWithPop(msg.id, "⚡", true) },
+                          ];
+                          if (isOwn) {
+                            items.push({
+                              label: "Edit Message",
+                              onClick: () => {
+                                setEditingMsgId(msg.id);
+                                setEditDraft(msg.content);
+                              },
+                            });
+                          }
+                          if (canManageMessages) {
+                            items.push({
+                              label: msg.pinned ? "Unpin Message" : "Pin Message",
+                              onClick: () => void onTogglePin(msg.id, !msg.pinned),
+                            });
+                          }
+                          if (canCreateThreads) {
+                            items.push({
+                              label: "Create Thread",
+                              onClick: () => {
+                                const title = msg.content.replace(/\s+/g, " ").slice(0, 32) || "discussion";
+                                void onCreateThread(msg.id, title);
+                              },
+                            });
+                          }
+                          items.push(
                             {
                               label: "Copy Text",
                               separatorBefore: true,
@@ -452,9 +527,18 @@ export const MainChat: React.FC<MainChatProps> = ({
                                 navigator.clipboard?.writeText(msg.id);
                                 onToast("Copied message ID");
                               },
-                            },
-                          ])
-                        }
+                            }
+                          );
+                          if (canDelete) {
+                            items.push({
+                              label: "Delete Message",
+                              danger: true,
+                              separatorBefore: true,
+                              onClick: () => void onDeleteMessage(msg.id),
+                            });
+                          }
+                          onContextMenu(e, items);
+                        }}
                       >
                         <div className="msg-toolbar">
                           {["🔥", "👍", "😂"].map((em) => (
@@ -481,12 +565,48 @@ export const MainChat: React.FC<MainChatProps> = ({
                           >
                             <Reply size={14} />
                           </button>
+                          {isOwn && (
+                            <button
+                              className="msg-toolbar-btn"
+                              title="Edit"
+                              onClick={() => {
+                                setEditingMsgId(msg.id);
+                                setEditDraft(msg.content);
+                              }}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                          )}
+                          {canManageMessages && (
+                            <button
+                              className="msg-toolbar-btn"
+                              title={msg.pinned ? "Unpin" : "Pin"}
+                              onClick={() => void onTogglePin(msg.id, !msg.pinned)}
+                            >
+                              <Pin size={13} color={msg.pinned ? "var(--brand)" : undefined} />
+                            </button>
+                          )}
+                          {canDelete && (
+                            <button
+                              className="msg-toolbar-btn"
+                              title="Delete"
+                              onClick={() => void onDeleteMessage(msg.id)}
+                            >
+                              <Trash2 size={13} color="var(--danger)" />
+                            </button>
+                          )}
                           <button
                             className="msg-toolbar-btn"
                             title="More"
                             onClick={(e) =>
                               onContextMenu(e, [
                                 { label: "Reply", onClick: () => setReplyTarget(msg) },
+                                ...(canCreateThreads
+                                  ? [{
+                                      label: "Create Thread",
+                                      onClick: () => void onCreateThread(msg.id, msg.content.slice(0, 28) || "thread"),
+                                    }]
+                                  : []),
                                 { label: "Copy Text", onClick: () => navigator.clipboard?.writeText(msg.content) },
                               ])
                             }
@@ -500,9 +620,9 @@ export const MainChat: React.FC<MainChatProps> = ({
                             <Avatar
                               name={authorName}
                               seed={msg.author_id}
-                              blobHash={author?.avatar_blob}
+                              blobHash={authorAvatarBlob}
                               size={40}
-                              decoration={author?.avatar_decoration}
+                              decoration={authorDecoration}
                             />
                           </div>
                         ) : (
@@ -548,9 +668,100 @@ export const MainChat: React.FC<MainChatProps> = ({
                               {authorName}
                             </strong>
                           )}
-                          {renderRichContent(msg.content, onToast)}
-                          {msg.edited_at_ms && <span className="msg-edited">(edited)</span>}
+                          {isEditing ? (
+                            <div className="msg-edit-box">
+                              <textarea
+                                className="field-textarea"
+                                style={{ minHeight: 54 }}
+                                value={editDraft}
+                                onChange={(e) => setEditDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && !e.shiftKey) {
+                                    e.preventDefault();
+                                    const next = editDraft.trim();
+                                    if (next) void onEditMessage(msg.id, next);
+                                    setEditingMsgId(null);
+                                  } else if (e.key === "Escape") {
+                                    setEditingMsgId(null);
+                                  }
+                                }}
+                                autoFocus
+                              />
+                              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                                escape to{" "}
+                                <button style={{ color: "var(--link)" }} onClick={() => setEditingMsgId(null)}>
+                                  cancel
+                                </button>{" "}
+                                · enter to{" "}
+                                <button
+                                  style={{ color: "var(--link)" }}
+                                  onClick={() => {
+                                    const next = editDraft.trim();
+                                    if (next) void onEditMessage(msg.id, next);
+                                    setEditingMsgId(null);
+                                  }}
+                                >
+                                  save
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              {renderRichContent(msg.content, onToast)}
+                              {msg.edited_at_ms && <span className="msg-edited">(edited)</span>}
+                            </>
+                          )}
                         </div>
+
+                        {poll && (
+                          <div className="poll-card">
+                            <div className="poll-question">{poll.question}</div>
+                            {(() => {
+                              const totalVotes = Object.values(poll.votes ?? {}).reduce(
+                                (sum, list) => sum + list.length,
+                                0
+                              );
+                              return poll.options.map((opt, oIdx) => {
+                                const voters = poll.votes?.[String(oIdx)] ?? [];
+                                const mine = voters.includes(localUserId);
+                                const pct = totalVotes > 0 ? Math.round((voters.length / totalVotes) * 100) : 0;
+                                return (
+                                  <button
+                                    key={`${poll.id}-${oIdx}`}
+                                    className={`poll-option${mine ? " voted" : ""}`}
+                                    onClick={() => {
+                                      let next: number[];
+                                      if (poll.allow_multiselect) {
+                                        const currentMine = Object.entries(poll.votes ?? {})
+                                          .filter(([, users]) => users.includes(localUserId))
+                                          .map(([k]) => Number(k));
+                                        next = currentMine.includes(oIdx)
+                                          ? currentMine.filter((i) => i !== oIdx)
+                                          : [...currentMine, oIdx];
+                                      } else {
+                                        next = mine ? [] : [oIdx];
+                                      }
+                                      void onVotePoll(poll.id, next);
+                                    }}
+                                  >
+                                    <span className="poll-option-bar" style={{ width: `${pct}%` }} />
+                                    <span className="poll-option-text">
+                                      {opt.emoji ? `${opt.emoji} ` : ""}
+                                      {opt.text}
+                                    </span>
+                                    <span className="poll-option-pct">
+                                      {voters.length} ({pct}%)
+                                    </span>
+                                  </button>
+                                );
+                              });
+                            })()}
+                            <div className="poll-meta">
+                              {Object.values(poll.votes ?? {}).reduce((s, l) => s + l.length, 0)} votes
+                              {poll.allow_multiselect ? " · Select multiple" : ""}
+                            </div>
+                          </div>
+                        )}
 
                         {msg.embed && (
                           <div
@@ -613,7 +824,7 @@ export const MainChat: React.FC<MainChatProps> = ({
           <div className="composer-wrap">
             {/* Compact overlay typing strip tucked cleanly above the composer (never pushes bottom edge!) */}
             <AnimatePresence>
-              {draft.trim().length > 0 && (
+              {(typingPeers.length > 0 || draft.trim().length > 0) && (
                 <motion.div
                   key="typing-strip"
                   className="typing-overlay"
@@ -621,10 +832,27 @@ export const MainChat: React.FC<MainChatProps> = ({
                   animate={{ opacity: 1, y: 0, transition: { duration: 0.16, ease: EASE_FLUID } }}
                   exit={{ opacity: 0, y: 3, transition: { duration: 0.12 } }}
                 >
-                  <TypingGlyph styleId={localProfile?.typing_style} />
-                  <span>
-                    {localProfile?.custom_typing_text?.trim() || "Composing…"}
-                  </span>
+                  {typingPeers.length > 0 ? (
+                    <>
+                      <TypingGlyph styleId={typingPeers[0].typing_style} />
+                      <span>
+                        <strong>
+                          {profiles[typingPeers[0].user_id]?.display_name ?? "Peer"}
+                        </strong>{" "}
+                        {typingPeers[0].custom_typing_text?.trim() ||
+                          (typingPeers.length > 1
+                            ? `and ${typingPeers.length - 1} more are typing…`
+                            : "is typing…")}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <TypingGlyph styleId={localProfile?.typing_style} />
+                      <span>
+                        {localProfile?.custom_typing_text?.trim() || "Composing…"}
+                      </span>
+                    </>
+                  )}
                 </motion.div>
               )}
             </AnimatePresence>
@@ -663,9 +891,21 @@ export const MainChat: React.FC<MainChatProps> = ({
               <textarea
                 className="composer-input"
                 rows={1}
-                placeholder={`Message ${isDm ? "@" : "#"}${channel.name}`}
+                disabled={!canSendMessages}
+                placeholder={
+                  canSendMessages
+                    ? `Message ${isDm ? "@" : "#"}${channel.name}`
+                    : "You do not have permission to send messages here"
+                }
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  const now = Date.now();
+                  if (e.target.value.trim() && now - lastTypingSentRef.current > 2500) {
+                    lastTypingSentRef.current = now;
+                    onTyping();
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
@@ -680,6 +920,15 @@ export const MainChat: React.FC<MainChatProps> = ({
                   >
                     {draft.length}/{MAX_MSG_CHARS}
                   </span>
+                )}
+                {canSendMessages && (
+                  <button
+                    className="header-icon-btn"
+                    title="Create Poll"
+                    onClick={onOpenCreatePoll}
+                  >
+                    <BarChart3 size={18} />
+                  </button>
                 )}
                 <button
                   className="header-icon-btn"

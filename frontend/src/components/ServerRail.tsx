@@ -13,6 +13,10 @@ interface ServerRailProps {
   onSelectHome: () => void;
   onSelectSpace: (spaceId: string) => void;
   onOpenCreateGuild: () => void;
+  onOpenJoinInvite: () => void;
+  onOpenInviteModal: (space: Space) => void;
+  onOpenServerSettings: (spaceId: string) => void;
+  onLeaveSpace: (space: Space) => void;
   onContextMenu: (e: React.MouseEvent, items: ContextMenuItem[]) => void;
   onToast: (msg: string) => void;
 }
@@ -25,6 +29,10 @@ export const ServerRail: React.FC<ServerRailProps> = ({
   onSelectHome,
   onSelectSpace,
   onOpenCreateGuild,
+  onOpenJoinInvite,
+  onOpenInviteModal,
+  onOpenServerSettings,
+  onLeaveSpace,
   onContextMenu,
   onToast,
 }) => {
@@ -52,14 +60,16 @@ export const ServerRail: React.FC<ServerRailProps> = ({
           onContextMenu(e, [
             { label: `Mark ${sp.name} Read`, onClick: () => onToast(`Marked ${sp.name} as read`) },
             {
-              label: "Copy Invite Ticket",
-              onClick: () => {
-                navigator.clipboard?.writeText(`chudcord://invite/${sp.vanity_slug ?? sp.id}`);
-                onToast("Copied chudcord://invite ticket!");
-              },
+              label: "Invite People",
+              onClick: () => onOpenInviteModal(sp),
             },
-            { label: "Notification Settings", separatorBefore: true, onClick: () => onToast("All notifications enabled") },
-            { label: "Leave Server", danger: true, separatorBefore: true, onClick: () => onToast("Server leave available in Phase 3") },
+            {
+              label: "Server Settings",
+              separatorBefore: true,
+              onClick: () => onOpenServerSettings(sp.id),
+            },
+            { label: "Notification Settings", onClick: () => onToast("All notifications enabled") },
+            { label: "Leave Server", danger: true, separatorBefore: true, onClick: () => onLeaveSpace(sp) },
           ])
         }
       >
@@ -214,7 +224,7 @@ export const ServerRail: React.FC<ServerRailProps> = ({
           aria-label="Join via Invite Ticket"
           onMouseEnter={(e) => showTip(e, "Join via Invite")}
           onMouseLeave={hideTip}
-          onClick={() => onToast("Paste a chudcord://invite/... ticket in Create/Join dialog")}
+          onClick={onOpenJoinInvite}
         >
           <Compass size={20} />
         </button>

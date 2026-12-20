@@ -6,12 +6,25 @@ import {
   profileFrameClass,
 } from "../lib/customization";
 import { Avatar } from "./Avatar";
-import type { ContextMenuItem, GuildRole, Member, UserProfile } from "../lib/types";
+import {
+  PERMISSIONS,
+  hasPermission,
+  type ContextMenuItem,
+  type GuildRole,
+  type Member,
+  type UserProfile,
+} from "../lib/types";
 
 interface MemberListProps {
   members: Member[];
   roles: GuildRole[];
   profiles: Record<string, UserProfile>;
+  localUserId: string;
+  myPermissions: number;
+  ownerId?: string;
+  onMessageMember: (userId: string) => void;
+  onManageRoles: () => void;
+  onKickMember: (userId: string, name: string) => void;
   onContextMenu: (e: React.MouseEvent, items: ContextMenuItem[]) => void;
   onToast: (msg: string) => void;
 }
@@ -20,9 +33,17 @@ export const MemberList: React.FC<MemberListProps> = ({
   members,
   roles,
   profiles,
+  localUserId,
+  myPermissions,
+  ownerId,
+  onMessageMember,
+  onManageRoles,
+  onKickMember,
   onContextMenu,
   onToast,
 }) => {
+  const canManageRoles = hasPermission(myPermissions, PERMISSIONS.MANAGE_ROLES);
+  const canKick = hasPermission(myPermissions, PERMISSIONS.KICK_MEMBERS);
   const groups = useMemo(() => {
     const hoistedRoles = [...roles]
       .filter((r) => r.hoisted)
@@ -79,20 +100,26 @@ export const MemberList: React.FC<MemberListProps> = ({
                 key={m.user_id}
                 className={`member-row${grp.offline ? " offline" : ""}`}
                 onClick={() => onToast(`${name} — Ed25519 peer`)}
-                onContextMenu={(e) =>
-                  onContextMenu(e, [
-                    { label: `Message ${name}`, onClick: () => onToast(`DM with ${name} lands in Phase 3`) },
-                    {
-                      label: "Copy User ID",
-                      onClick: () => {
-                        navigator.clipboard?.writeText(m.user_id);
-                        onToast("Copied User ID");
-                      },
+                onContextMenu={(e) => {
+                  const items: ContextMenuItem[] = [];
+                  if (m.user_id !== localUserId) {
+                    items.push({ label: `Message ${name}`, onClick: () => onMessageMember(m.user_id) });
+                  }
+                  items.push({
+                    label: "Copy User ID",
+                    onClick: () => {
+                      navigator.clipboard?.writeText(m.user_id);
+                      onToast("Copied User ID");
                     },
-                    { label: "Manage Roles", separatorBefore: true, onClick: () => onToast("Role assignment arrives in Phase 3") },
-                    { label: "Kick Member", danger: true, onClick: () => onToast("Kick + SpaceKey epoch rotation in Phase 3") },
-                  ])
-                }
+                  });
+                  if (canManageRoles) {
+                    items.push({ label: "Manage Roles", separatorBefore: true, onClick: onManageRoles });
+                  }
+                  if (canKick && m.user_id !== localUserId && m.user_id !== ownerId) {
+                    items.push({ label: "Kick Member", danger: true, onClick: () => onKickMember(m.user_id, name) });
+                  }
+                  onContextMenu(e, items);
+                }}
               >
                 <Avatar
                   name={name}

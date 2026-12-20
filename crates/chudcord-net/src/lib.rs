@@ -46,6 +46,11 @@ pub enum NetEvent {
         peer_user_id: UserId,
         peer_name: String,
     },
+    GroupDmInvited {
+        space_id: SpaceId,
+        name: String,
+        inviter_user_id: UserId,
+    },
     BlobFetched {
         hash: BlobHash,
     },
@@ -53,6 +58,8 @@ pub enum NetEvent {
         space_id: SpaceId,
         channel_id: ChannelId,
         user_id: UserId,
+        typing_style: Option<String>,
+        custom_typing_text: Option<String>,
     },
     PeerPresenceUpdated {
         user_id: UserId,
@@ -112,6 +119,7 @@ pub struct NetNode {
     broadcaster_tree: Arc<Mutex<RelayTreeManager>>,
     tier1_forward_targets: Arc<Mutex<HashMap<(SpaceId, UserId), Vec<PeerHint>>>>,
     video_decode_tx: mpsc::Sender<DecodeJob>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for NetNode {
@@ -147,6 +155,7 @@ impl NetNode {
         relay_mode: RelayMode,
     ) -> anyhow::Result<Self> {
         let secret_key = SecretKey::from_bytes(&identity.device_secret);
+        let wait_for_relay = !matches!(relay_mode, RelayMode::Disabled);
 
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
@@ -156,6 +165,7 @@ impl NetNode {
             .await?;
 
         let (events_tx, _) = broadcast::channel(1024);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         // Bounded 3-frame video decode channel so slow consumers drop stale frames instead of lagging!
         let (video_decode_tx, mut video_decode_rx) = mpsc::channel::<DecodeJob>(3);
 
@@ -175,6 +185,7 @@ impl NetNode {
             broadcaster_tree: Arc::new(Mutex::new(RelayTreeManager::default())),
             tier1_forward_targets: Arc::new(Mutex::new(HashMap::new())),
             video_decode_tx,
+            shutdown_tx,
         };
 
         // Dedicated background OS thread for multi-core SIMD video decoding (keeps UI 100% silky smooth!).
@@ -217,11 +228,16 @@ impl NetNode {
                 }
             })?;
 
-        // Wait for home relay readiness and notify UI.
+        // Wait for home relay readiness and notify UI (skip 10s wait when RelayMode::Disabled for localhost).
         let online_node = node.clone();
         tokio::spawn(async move {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(10), online_node.endpoint.online()).await;
+            if wait_for_relay {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    online_node.endpoint.online(),
+                )
+                .await;
+            }
             let hint = online_node.local_peer_hint();
             info!(
                 endpoint_id = %hint.endpoint_id,
@@ -232,7 +248,7 @@ impl NetNode {
                 endpoint_id: hint.endpoint_id,
                 relay_url: hint.relay_url,
             });
-            // Immediately trigger initial sync + heartbeat once relay is bound!
+            // Immediately trigger initial sync + heartbeat once node is ready!
             online_node.broadcast_heartbeat().await;
             online_node.sync_all_spaces().await;
         });
@@ -245,28 +261,59 @@ impl NetNode {
 
         // 5-second Mesh Heartbeat + Peer Exchange (PEX) + Liveness Pruner loop.
         let hb_node = node.clone();
+        let mut hb_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.tick().await;
             loop {
-                interval.tick().await;
-                hb_node.broadcast_heartbeat().await;
-                hb_node.prune_stale_peers();
+                tokio::select! {
+                    _ = hb_shutdown.changed() => {
+                        if *hb_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        hb_node.broadcast_heartbeat().await;
+                        hb_node.prune_stale_peers();
+                    }
+                }
             }
         });
 
         // 15-second Anti-Entropy Frontier Sync loop for offline catch-up.
         let sync_node = node.clone();
+        let mut sync_shutdown = shutdown_rx;
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.tick().await;
             loop {
-                interval.tick().await;
-                sync_node.sync_all_spaces().await;
+                tokio::select! {
+                    _ = sync_shutdown.changed() => {
+                        if *sync_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        sync_node.sync_all_spaces().await;
+                    }
+                }
             }
         });
 
         Ok(node)
+    }
+
+    /// Gracefully stop background loops, drop cached QUIC connections, and close the Iroh endpoint.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        {
+            let mut pool = self.peer_conns.lock().await;
+            pool.clear();
+        }
+        if let Ok(mut senders) = self.video_senders.lock() {
+            senders.clear();
+        }
+        self.endpoint.close().await;
     }
 
     /// Wire the live `VoiceEngine` directly into `NetNode` so incoming QUIC voice/stream-audio packets
@@ -483,6 +530,28 @@ impl NetNode {
             initiator_cert: self.identity.certificate.clone(),
             initiator_profile: my_profile,
             initiator_hint: self.local_peer_hint(),
+        };
+        self.send_uni_to_peers(&[target_hint], req).await;
+    }
+
+    /// Invite a peer into an encrypted multi-member Group DM with a sealed SpaceKey.
+    pub async fn send_group_dm_invite(
+        &self,
+        space_id: SpaceId,
+        name: String,
+        sealed_space_key: EncryptedEnvelope,
+        my_profile: UserProfile,
+        peer_hints: Vec<PeerHint>,
+        target_hint: PeerHint,
+    ) {
+        let req = WireRequest::GroupDmInvite {
+            space_id,
+            name,
+            sealed_space_key,
+            initiator_cert: self.identity.certificate.clone(),
+            initiator_profile: my_profile,
+            initiator_hint: self.local_peer_hint(),
+            peer_hints,
         };
         self.send_uni_to_peers(&[target_hint], req).await;
     }
@@ -734,6 +803,17 @@ impl NetNode {
     }
 
     pub async fn broadcast_typing(&self, space_id: SpaceId, channel_id: ChannelId) {
+        self.broadcast_typing_custom(space_id, channel_id, None, None)
+            .await;
+    }
+
+    pub async fn broadcast_typing_custom(
+        &self,
+        space_id: SpaceId,
+        channel_id: ChannelId,
+        typing_style: Option<String>,
+        custom_typing_text: Option<String>,
+    ) {
         let hints = self.db.list_peer_hints(&space_id).unwrap_or_default();
         self.send_uni_to_peers(
             &hints,
@@ -741,6 +821,8 @@ impl NetNode {
                 space_id,
                 channel_id,
                 user_id: self.identity.user_id(),
+                typing_style,
+                custom_typing_text,
             },
         )
         .await;
@@ -771,9 +853,20 @@ impl NetNode {
         space_id: &SpaceId,
         event: &SyncEvent,
     ) -> anyhow::Result<()> {
-        let key = match self.db.get_latest_space_key(space_id)? {
-            Some(k) => k,
-            None => return Ok(()),
+        let key = match &event.payload {
+            EventPayload::KeyEpochRotated { new_epoch, .. } => {
+                match self.db.get_space_key(space_id, new_epoch.saturating_sub(1))? {
+                    Some(k) => k,
+                    None => match self.db.get_latest_space_key(space_id)? {
+                        Some(k) => k,
+                        None => return Ok(()),
+                    },
+                }
+            }
+            _ => match self.db.get_latest_space_key(space_id)? {
+                Some(k) => k,
+                None => return Ok(()),
+            },
         };
         let plaintext = serde_json::to_vec(event)?;
         let envelope = key.encrypt(&plaintext)?;
@@ -973,6 +1066,14 @@ impl NetNode {
                 Err(_) => continue,
             };
             if event.space_id != *space_id {
+                continue;
+            }
+            if !matches!(event.payload, EventPayload::MemberJoined { .. })
+                && self
+                    .db
+                    .is_member_kicked(space_id, event.author_id())
+                    .unwrap_or(false)
+            {
                 continue;
             }
             if let EventPayload::KeyEpochRotated { ref sealed_keys, .. } = event.payload {
@@ -1184,6 +1285,49 @@ impl NetNode {
                 // Sync immediately to pull their initial message!
                 let _ = self.sync_space_with_peer(&dm_space_id, &initiator_hint).await;
             }
+            WireRequest::GroupDmInvite {
+                space_id,
+                name,
+                sealed_space_key,
+                initiator_cert,
+                initiator_profile,
+                initiator_hint,
+                peer_hints,
+            } => {
+                if initiator_cert.verify().is_err() {
+                    return;
+                }
+                let Ok(key) = open_sealed_space_key(
+                    &self.identity.x25519_secret,
+                    &initiator_cert.x25519_public,
+                    &sealed_space_key,
+                ) else {
+                    return;
+                };
+                let _ = self.db.save_space_key(&space_id, &key);
+                let _ = self.db.upsert_profile_local(&initiator_profile);
+                let _ = self.db.upsert_peer_hint(&space_id, &initiator_hint);
+                let my_ep = self.endpoint_id_string();
+                for h in peer_hints {
+                    if h.endpoint_id != my_ep {
+                        let _ = self.db.upsert_peer_hint(&space_id, &h);
+                    }
+                }
+                let _ = self.db.ensure_placeholder_space(
+                    &space_id,
+                    &name,
+                    initiator_cert.user_id,
+                    true,
+                    None,
+                    key.epoch,
+                );
+                let _ = self.events_tx.send(NetEvent::GroupDmInvited {
+                    space_id: space_id.clone(),
+                    name,
+                    inviter_user_id: initiator_cert.user_id,
+                });
+                let _ = self.sync_space_with_peer(&space_id, &initiator_hint).await;
+            }
             WireRequest::MeshHeartbeat {
                 user_id,
                 presence,
@@ -1239,11 +1383,15 @@ impl NetNode {
                 space_id,
                 channel_id,
                 user_id,
+                typing_style,
+                custom_typing_text,
             } => {
                 let _ = self.events_tx.send(NetEvent::TypingReceived {
                     space_id,
                     channel_id,
                     user_id,
+                    typing_style,
+                    custom_typing_text,
                 });
             }
             WireRequest::VoicePresence(state) => {
@@ -1420,8 +1568,17 @@ impl NetNode {
                     .unwrap_or_default();
                 let mut missing_events = Vec::with_capacity(missing_raw.len());
                 for ev in missing_raw {
+                    let enc_key = match &ev.payload {
+                        EventPayload::KeyEpochRotated { new_epoch, .. } => self
+                            .db
+                            .get_space_key(&space_id, new_epoch.saturating_sub(1))
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| key.clone()),
+                        _ => key.clone(),
+                    };
                     if let Ok(pt) = serde_json::to_vec(&ev) {
-                        if let Ok(env) = key.encrypt(&pt) {
+                        if let Ok(env) = enc_key.encrypt(&pt) {
                             missing_events.push(env);
                         }
                     }

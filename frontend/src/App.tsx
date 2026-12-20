@@ -1,17 +1,41 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  apiAddFriendByTicket,
   apiBootstrap,
   apiCreateChannel,
+  apiCreateGroupDm,
+  apiCreatePoll,
   apiCreateSpace,
+  apiCreateThread,
+  apiDeleteChannel,
+  apiDeleteGuildRole,
+  apiDeleteMessage,
+  apiEditMessage,
+  apiGenerateFriendTicket,
+  apiGenerateInviteTicket,
+  apiJoinSpaceByTicket,
+  apiKickMember,
+  apiLeaveSpace,
   apiSendMessage,
+  apiSendTyping,
+  apiSetMemberGuildRoles,
   apiSpaceSnapshot,
+  apiStartDmWithUser,
+  apiTogglePinMessage,
   apiToggleReaction,
+  apiUpdateChannel,
   apiUpdateConfig,
   apiUpdateProfile,
+  apiUpdateSpace,
+  apiUpdateSpaceMemberProfile,
+  apiUpsertGuildRole,
+  apiVotePoll,
+  subscribeToBackendEvents,
 } from "./lib/bridge";
 import { EASE_FLUID, TRANSITION_DRAWER, TRANSITION_EXIT } from "./lib/motion";
 import {
+  PERMISSIONS,
   isBaseTheme,
   type AppConfig,
   type BootstrapState,
@@ -19,9 +43,13 @@ import {
   type ChannelKind,
   type ContextMenuItem,
   type ContextMenuState,
+  type PollOption,
   type PresenceStatus,
+  type Space,
+  type SpaceMemberProfile,
   type SpaceSnapshot,
   type ThemeId,
+  type TypingPeerState,
   type UserProfile,
 } from "./lib/types";
 import { TitleBar } from "./components/TitleBar";
@@ -34,6 +62,14 @@ import { FriendsView } from "./components/FriendsView";
 import { ProfilePopout } from "./components/ProfilePopout";
 import { ContextMenu } from "./components/ContextMenu";
 import { SettingsModal } from "./components/SettingsModal";
+import {
+  ChannelEditorModal,
+  CreateJoinServerModal,
+  CreatePollModal,
+  DmConnectModal,
+  InviteModal,
+  ServerSettingsModal,
+} from "./components/Phase3Modals";
 
 export const App: React.FC = () => {
   const [boot, setBoot] = useState<BootstrapState | null>(null);
@@ -58,10 +94,16 @@ export const App: React.FC = () => {
   const [popoutOpen, setPopoutOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [createGuildOpen, setCreateGuildOpen] = useState(false);
-  const [newGuildName, setNewGuildName] = useState("");
-  const [createChannelKind, setCreateChannelKind] = useState<ChannelKind | null>(null);
-  const [newChannelName, setNewChannelName] = useState("");
+  const [typingPeers, setTypingPeers] = useState<TypingPeerState[]>([]);
+
+  // Phase 3 native modals
+  const [cjModal, setCjModal] = useState<{ open: boolean; tab: "create" | "join" }>({ open: false, tab: "create" });
+  const [inviteSpace, setInviteSpace] = useState<Space | null>(null);
+  const [dmConnectModal, setDmConnectModal] = useState<{ open: boolean; tab: "group" | "friend" }>({ open: false, tab: "group" });
+  const [channelModal, setChannelModal] = useState<{ open: boolean; kind: ChannelKind; editing: Channel | null }>({ open: false, kind: "Text", editing: null });
+  const [pollModalOpen, setPollModalOpen] = useState(false);
+  const [serverSettings, setServerSettings] = useState<{ open: boolean; spaceId: string | null; tab: "overview" | "roles" | "members" }>({ open: false, spaceId: null, tab: "overview" });
+
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -106,14 +148,88 @@ export const App: React.FC = () => {
     })();
   }, []);
 
+  // Real-time Rust -> React push event subscriptions (zero polling!)
+  useEffect(() => {
+    return subscribeToBackendEvents({
+      onNodeOnline: ({ endpoint_id }) => {
+        setBoot((prev) => (prev ? { ...prev, endpoint_id } : prev));
+      },
+      onSpaceSynced: (payload) => {
+        setBoot((prev) =>
+          prev
+            ? {
+                ...prev,
+                spaces: payload.spaces,
+                profiles: { ...prev.profiles, ...payload.profiles },
+              }
+            : prev
+        );
+        setSnapshots((prev) => ({ ...prev, [payload.space_id]: payload.snapshot }));
+      },
+      onDmReceived: (payload) => {
+        setBoot((prev) =>
+          prev
+            ? {
+                ...prev,
+                spaces: payload.spaces,
+                profiles: { ...prev.profiles, ...payload.profiles },
+              }
+            : prev
+        );
+        setSnapshots((prev) => ({ ...prev, [payload.space_id]: payload.snapshot }));
+        const incoming = payload.spaces.find((s) => s.id === payload.space_id);
+        if (incoming) showToast(`New encrypted conversation: ${incoming.name}`);
+      },
+      onTyping: (payload) => {
+        const expires = Date.now() + 4500;
+        setTypingPeers((prev) => {
+          const rest = prev.filter(
+            (t) => !(t.channel_id === payload.channel_id && t.user_id === payload.user_id)
+          );
+          return [...rest, { ...payload, expires_at_ms: expires }];
+        });
+      },
+      onPresence: ({ user_id, presence }) => {
+        setBoot((prev) => {
+          if (!prev) return prev;
+          const existing = prev.profiles[user_id];
+          return {
+            ...prev,
+            live_presences: { ...(prev.live_presences ?? {}), [user_id]: presence },
+            profiles: existing
+              ? { ...prev.profiles, [user_id]: { ...existing, presence } }
+              : prev.profiles,
+          };
+        });
+      },
+      onPeerError: ({ context, error }) => {
+        showToast(`${context}: ${error}`);
+      },
+    });
+  }, [showToast]);
+
+  // Prune expired typing indicators cleanly
+  useEffect(() => {
+    if (typingPeers.length === 0) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setTypingPeers((prev) => prev.filter((t) => t.expires_at_ms > now));
+    }, 800);
+    return () => window.clearInterval(id);
+  }, [typingPeers.length]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setSettingsTab(null);
         setPopoutOpen(false);
         setContextMenu(null);
-        setCreateGuildOpen(false);
-        setCreateChannelKind(null);
+        setCjModal((p) => ({ ...p, open: false }));
+        setInviteSpace(null);
+        setDmConnectModal((p) => ({ ...p, open: false }));
+        setChannelModal((p) => ({ ...p, open: false }));
+        setPollModalOpen(false);
+        setServerSettings((p) => ({ ...p, open: false }));
       }
     };
     window.addEventListener("keydown", onKey);
@@ -174,14 +290,73 @@ export const App: React.FC = () => {
     ? boot?.spaces.find((s) => s.id === currentSpaceId) ?? null
     : null;
   const currentSnap = currentSpaceId ? snapshots[currentSpaceId] : undefined;
+  const currentPermissions =
+    currentSnap?.my_permissions ??
+    (currentSpace?.is_dm
+      ? PERMISSIONS.DEFAULT_MEMBER_PERMISSIONS | PERMISSIONS.MANAGE_MESSAGES
+      : PERMISSIONS.ADMINISTRATOR);
   const currentChannel =
     activeView === "home" && activeHomeTab === "dm"
-      ? currentSnap?.channels[0] ?? null
+      ? currentSnap?.channels.find((c) => c.kind === "Text") ?? currentSnap?.channels[0] ?? null
       : currentSnap?.channels.find((c) => c.id === activeChannelId) ?? null;
+
+  const activeChannelTyping = useMemo(
+    () =>
+      currentChannel
+        ? typingPeers.filter((t) => t.channel_id === currentChannel.id)
+        : [],
+    [typingPeers, currentChannel]
+  );
 
   const handleSendMessage = async (content: string, replyTo: string | null) => {
     if (!currentSpaceId || !currentChannel) return;
     await apiSendMessage(currentSpaceId, currentChannel.id, content, replyTo);
+    await loadSnapshot(currentSpaceId);
+  };
+
+  const handleEditMessage = async (messageId: string, newContent: string) => {
+    if (!currentSpaceId) return;
+    await apiEditMessage(currentSpaceId, messageId, newContent);
+    await loadSnapshot(currentSpaceId);
+  };
+
+  const handleDeleteMessage = async (messageId: string) => {
+    if (!currentSpaceId) return;
+    await apiDeleteMessage(currentSpaceId, messageId);
+    await loadSnapshot(currentSpaceId);
+    showToast("Message deleted");
+  };
+
+  const handleTogglePin = async (messageId: string, pinned: boolean) => {
+    if (!currentSpaceId) return;
+    await apiTogglePinMessage(currentSpaceId, messageId, pinned);
+    await loadSnapshot(currentSpaceId);
+    showToast(pinned ? "Message pinned" : "Message unpinned");
+  };
+
+  const handleCreateThread = async (starterMessageId: string | null, name: string) => {
+    if (!currentSpaceId || !currentChannel) return;
+    const th = await apiCreateThread(currentSpaceId, currentChannel.id, starterMessageId, name);
+    await loadSnapshot(currentSpaceId);
+    setActiveChannelId(th.id);
+    showToast(`Created thread "${th.name}"`);
+  };
+
+  const handleCreatePoll = async (
+    question: string,
+    options: PollOption[],
+    allowMultiselect: boolean,
+    durationHours: number | null
+  ) => {
+    if (!currentSpaceId || !currentChannel) return;
+    await apiCreatePoll(currentSpaceId, currentChannel.id, question, options, allowMultiselect, durationHours);
+    await loadSnapshot(currentSpaceId);
+    showToast("Poll posted!");
+  };
+
+  const handleVotePoll = async (pollId: string, optionIndices: number[]) => {
+    if (!currentSpaceId) return;
+    await apiVotePoll(currentSpaceId, pollId, optionIndices);
     await loadSnapshot(currentSpaceId);
   };
 
@@ -208,6 +383,14 @@ export const App: React.FC = () => {
     );
   };
 
+  const handleSaveSpaceMemberProfile = async (
+    spaceId: string,
+    mp: SpaceMemberProfile
+  ) => {
+    await apiUpdateSpaceMemberProfile(spaceId, mp);
+    await loadSnapshot(spaceId);
+  };
+
   const handleSetPresence = (status: PresenceStatus) => {
     if (!boot) return;
     void handleSaveProfile({ ...boot.profile, presence: status });
@@ -218,29 +401,66 @@ export const App: React.FC = () => {
     setBoot((prev) => (prev ? { ...prev, config: saved } : prev));
   };
 
-  const handleCreateGuild = async () => {
-    if (!newGuildName.trim()) return;
-    const sp = await apiCreateSpace(newGuildName, "Serverless P2P Guild");
-    setNewGuildName("");
-    setCreateGuildOpen(false);
-    setBoot((prev) => (prev ? { ...prev, spaces: [...prev.spaces, sp] } : prev));
+  const handleCreateGuild = async (
+    name: string,
+    description: string,
+    vanitySlug: string | null
+  ) => {
+    const sp = await apiCreateSpace(name, description, vanitySlug);
+    const data = await apiBootstrap();
+    setBoot(data);
     await handleSelectSpace(sp.id);
-    showToast(`Created guild "${sp.name}"`);
+    showToast(`Created server "${sp.name}"`);
   };
 
-  const handleCreateChannel = async () => {
-    if (!activeSpaceId || !createChannelKind || !newChannelName.trim()) return;
-    const ch = await apiCreateChannel(
-      activeSpaceId,
-      newChannelName.toLowerCase().replace(/\s+/g, "-"),
-      createChannelKind,
-      null
-    );
-    setNewChannelName("");
-    setCreateChannelKind(null);
-    await loadSnapshot(activeSpaceId);
-    if (ch.kind !== "Voice") setActiveChannelId(ch.id);
-    showToast(`Created ${ch.kind} channel #${ch.name}`);
+  const handleJoinGuild = async (ticket: string) => {
+    const sp = await apiJoinSpaceByTicket(ticket);
+    const data = await apiBootstrap();
+    setBoot(data);
+    await handleSelectSpace(sp.id);
+    showToast(`Joined "${sp.name}" over P2P!`);
+  };
+
+  const handleLeaveSpace = async (space: Space) => {
+    await apiLeaveSpace(space.id);
+    const data = await apiBootstrap();
+    setBoot(data);
+    const nextGuild = data.spaces.find((s) => !s.is_dm);
+    if (nextGuild) {
+      await handleSelectSpace(nextGuild.id);
+    } else {
+      setActiveSpaceId(null);
+      setActiveView("home");
+      setActiveHomeTab("friends");
+    }
+    showToast(`Left "${space.name}"`);
+  };
+
+  const handleStartDm = async (targetUserId: string) => {
+    try {
+      const dm = await apiStartDmWithUser(targetUserId);
+      const data = await apiBootstrap();
+      setBoot(data);
+      await handleSelectDm(dm.id);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleCreateGroupDm = async (name: string, memberIds: string[]) => {
+    const sp = await apiCreateGroupDm(name, memberIds);
+    const data = await apiBootstrap();
+    setBoot(data);
+    await handleSelectDm(sp.id);
+    showToast(`Created Group DM "${sp.name}"`);
+  };
+
+  const handleAddFriend = async (ticket: string) => {
+    const dm = await apiAddFriendByTicket(ticket);
+    const data = await apiBootstrap();
+    setBoot(data);
+    await handleSelectDm(dm.id);
+    showToast(`Connected with ${dm.name}!`);
   };
 
   if (!boot) {
@@ -262,7 +482,7 @@ export const App: React.FC = () => {
   }
 
   const dmPeerProfile =
-    currentSpace?.is_dm && currentSpace.dm_peer_id
+    currentSpace?.is_dm && !currentSpace.is_group_dm && currentSpace.dm_peer_id
       ? boot.profiles[currentSpace.dm_peer_id] ?? null
       : null;
 
@@ -272,6 +492,13 @@ export const App: React.FC = () => {
         ? "Direct Messages"
         : "Friends"
       : currentSpace?.name ?? "ChudCord";
+
+  const srvSettingsSpace = serverSettings.spaceId
+    ? boot.spaces.find((s) => s.id === serverSettings.spaceId) ?? null
+    : null;
+  const srvSettingsSnap = serverSettings.spaceId
+    ? snapshots[serverSettings.spaceId]
+    : undefined;
 
   return (
     <div className="app-shell">
@@ -298,7 +525,14 @@ export const App: React.FC = () => {
             setActiveHomeTab("friends");
           }}
           onSelectSpace={(id) => void handleSelectSpace(id)}
-          onOpenCreateGuild={() => setCreateGuildOpen(true)}
+          onOpenCreateGuild={() => setCjModal({ open: true, tab: "create" })}
+          onOpenJoinInvite={() => setCjModal({ open: true, tab: "join" })}
+          onOpenInviteModal={(sp) => setInviteSpace(sp)}
+          onOpenServerSettings={(spaceId) => {
+            void loadSnapshot(spaceId);
+            setServerSettings({ open: true, spaceId, tab: "overview" });
+          }}
+          onLeaveSpace={(sp) => void handleLeaveSpace(sp)}
           onContextMenu={handleContextMenu}
           onToast={showToast}
         />
@@ -315,10 +549,22 @@ export const App: React.FC = () => {
             activeDmId={activeDmId}
             activeVoiceChannelId={activeVoice?.channelId ?? null}
             localProfile={boot.profile}
+            myPermissions={currentPermissions}
             onSelectChannel={handleSelectChannel}
             onSelectFriends={() => setActiveHomeTab("friends")}
             onSelectDm={(id) => void handleSelectDm(id)}
-            onOpenCreateChannel={(kind) => setCreateChannelKind(kind)}
+            onOpenCreateChannel={(kind) => setChannelModal({ open: true, kind, editing: null })}
+            onEditChannel={(ch) => setChannelModal({ open: true, kind: ch.kind, editing: ch })}
+            onOpenInvite={() => currentSpace && setInviteSpace(currentSpace)}
+            onOpenServerSettings={(tab) =>
+              currentSpace &&
+              setServerSettings({
+                open: true,
+                spaceId: currentSpace.id,
+                tab: tab ?? "overview",
+              })
+            }
+            onOpenDmConnect={(tab) => setDmConnectModal({ open: true, tab })}
             onOpenSettings={(t) => setSettingsTab(t ?? "appearance")}
             onContextMenu={handleContextMenu}
             onToast={showToast}
@@ -336,11 +582,8 @@ export const App: React.FC = () => {
                 <FriendsView
                   profiles={boot.profiles}
                   localUserId={boot.user_id}
-                  onStartDm={(uid) => {
-                    const dm = dmSpaces.find((s) => s.dm_peer_id === uid);
-                    if (dm) void handleSelectDm(dm.id);
-                    else showToast("Direct message handshake lands in Phase 3!");
-                  }}
+                  onStartDm={(uid) => void handleStartDm(uid)}
+                  onOpenAddFriend={() => setDmConnectModal({ open: true, tab: "friend" })}
                   onToast={showToast}
                 />
               </motion.div>
@@ -365,16 +608,34 @@ export const App: React.FC = () => {
                       ? currentSnap?.pinned_messages[currentChannel.id] ?? []
                       : []
                   }
+                  polls={
+                    currentChannel
+                      ? currentSnap?.polls?.[currentChannel.id] ?? []
+                      : []
+                  }
                   members={currentSnap?.members ?? []}
                   roles={currentSnap?.roles ?? []}
                   profiles={boot.profiles}
                   localUserId={boot.user_id}
+                  myPermissions={currentPermissions}
+                  typingPeers={activeChannelTyping}
                   showMemberList={showMemberList}
                   compactMode={compactMode}
                   isDm={!!currentSpace?.is_dm}
                   dmAvatarSeed={dmPeerProfile?.user_id}
                   onToggleMemberList={() => setShowMemberList((v) => !v)}
                   onSendMessage={handleSendMessage}
+                  onEditMessage={handleEditMessage}
+                  onDeleteMessage={handleDeleteMessage}
+                  onTogglePin={handleTogglePin}
+                  onCreateThread={handleCreateThread}
+                  onOpenCreatePoll={() => setPollModalOpen(true)}
+                  onVotePoll={handleVotePoll}
+                  onTyping={() => {
+                    if (currentSpaceId && currentChannel) {
+                      void apiSendTyping(currentSpaceId, currentChannel.id);
+                    }
+                  }}
                   onToggleReaction={handleToggleReaction}
                   onContextMenu={handleContextMenu}
                   onToast={showToast}
@@ -399,6 +660,27 @@ export const App: React.FC = () => {
                           members={currentSnap?.members ?? []}
                           roles={currentSnap?.roles ?? []}
                           profiles={boot.profiles}
+                          localUserId={boot.user_id}
+                          myPermissions={currentPermissions}
+                          ownerId={currentSpace?.owner_id}
+                          onMessageMember={(uid) => void handleStartDm(uid)}
+                          onManageRoles={() =>
+                            currentSpace &&
+                            setServerSettings({
+                              open: true,
+                              spaceId: currentSpace.id,
+                              tab: "members",
+                            })
+                          }
+                          onKickMember={(uid, name) => {
+                            if (!currentSpace) return;
+                            void apiKickMember(currentSpace.id, uid)
+                              .then(async () => {
+                                await loadSnapshot(currentSpace.id);
+                                showToast(`Kicked ${name} & rotated SpaceKey`);
+                              })
+                              .catch((e) => showToast(String(e)));
+                          }}
                           onContextMenu={handleContextMenu}
                           onToast={showToast}
                         />
@@ -478,88 +760,137 @@ export const App: React.FC = () => {
             onChangeTheme={(t) => setActiveTheme(t)}
             onToggleCompact={() => setCompactMode((v) => !v)}
             onSaveProfile={handleSaveProfile}
+            onSaveSpaceMemberProfile={handleSaveSpaceMemberProfile}
             onSaveConfig={handleSaveConfig}
             onToast={showToast}
           />
         )}
       </AnimatePresence>
 
-      <AnimatePresence>
-        {createGuildOpen && (
-          <motion.div
-            key="create-guild-bg"
-            className="modal-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1, transition: { duration: 0.18 } }}
-            exit={{ opacity: 0, transition: TRANSITION_EXIT }}
-            onClick={() => setCreateGuildOpen(false)}
-          >
-            <motion.div
-              className="small-modal"
-              initial={{ opacity: 0, scale: 0.95, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.2, ease: EASE_FLUID } }}
-              exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <h2 style={{ margin: 0, fontSize: 19 }}>Create a Serverless Guild</h2>
-              <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-                Signed locally with your Ed25519 keypair and synced peer-to-peer over Iroh QUIC.
-              </div>
-              <input
-                className="field-input"
-                placeholder="Guild name"
-                value={newGuildName}
-                onChange={(e) => setNewGuildName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void handleCreateGuild();
-                }}
-                autoFocus
-              />
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                <button className="btn-secondary" onClick={() => setCreateGuildOpen(false)}>Cancel</button>
-                <button className="btn-brand" onClick={() => void handleCreateGuild()}>Create</button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <CreateJoinServerModal
+        open={cjModal.open}
+        initialTab={cjModal.tab}
+        onClose={() => setCjModal((p) => ({ ...p, open: false }))}
+        onCreate={handleCreateGuild}
+        onJoin={handleJoinGuild}
+      />
 
-      <AnimatePresence>
-        {createChannelKind && (
-          <motion.div
-            key="create-ch-bg"
-            className="modal-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1, transition: { duration: 0.18 } }}
-            exit={{ opacity: 0, transition: TRANSITION_EXIT }}
-            onClick={() => setCreateChannelKind(null)}
-          >
-            <motion.div
-              className="small-modal"
-              initial={{ opacity: 0, scale: 0.95, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.2, ease: EASE_FLUID } }}
-              exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <h2 style={{ margin: 0, fontSize: 19 }}>Create {createChannelKind} Channel</h2>
-              <input
-                className="field-input"
-                placeholder="new-channel"
-                value={newChannelName}
-                onChange={(e) => setNewChannelName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void handleCreateChannel();
-                }}
-                autoFocus
-              />
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                <button className="btn-secondary" onClick={() => setCreateChannelKind(null)}>Cancel</button>
-                <button className="btn-brand" onClick={() => void handleCreateChannel()}>Create</button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <InviteModal
+        open={!!inviteSpace}
+        space={inviteSpace}
+        canManageGuild={
+          inviteSpace?.id === currentSpaceId
+            ? (BigInt(currentPermissions) & BigInt(PERMISSIONS.ADMINISTRATOR)) !== 0n ||
+              (BigInt(currentPermissions) & BigInt(PERMISSIONS.MANAGE_GUILD)) !== 0n
+            : true
+        }
+        onGenerate={apiGenerateInviteTicket}
+        onClose={() => setInviteSpace(null)}
+        onToast={showToast}
+      />
+
+      <DmConnectModal
+        open={dmConnectModal.open}
+        initialTab={dmConnectModal.tab}
+        profiles={boot.profiles}
+        localUserId={boot.user_id}
+        onClose={() => setDmConnectModal((p) => ({ ...p, open: false }))}
+        onCreateGroupDm={handleCreateGroupDm}
+        onGenerateFriendTicket={apiGenerateFriendTicket}
+        onAddFriend={handleAddFriend}
+        onToast={showToast}
+      />
+
+      <ChannelEditorModal
+        open={channelModal.open}
+        editing={channelModal.editing}
+        initialKind={channelModal.kind}
+        categories={(currentSnap?.channels ?? []).filter((c) => c.kind === "Category")}
+        onClose={() => setChannelModal((p) => ({ ...p, open: false }))}
+        onCreate={async (name, kind, topic, categoryId, bitrateKbps) => {
+          if (!activeSpaceId) return;
+          const ch = await apiCreateChannel(activeSpaceId, name, kind, categoryId, topic, bitrateKbps);
+          await loadSnapshot(activeSpaceId);
+          if (ch.kind !== "Voice" && ch.kind !== "Category") setActiveChannelId(ch.id);
+          showToast(`Created ${ch.kind} channel #${ch.name}`);
+        }}
+        onUpdate={async (channelId, name, topic, categoryId, position, bitrateKbps) => {
+          if (!activeSpaceId) return;
+          await apiUpdateChannel(activeSpaceId, channelId, name, topic, categoryId, position, bitrateKbps);
+          await loadSnapshot(activeSpaceId);
+          showToast(`Updated #${name}`);
+        }}
+        onDelete={async (channelId) => {
+          if (!activeSpaceId) return;
+          await apiDeleteChannel(activeSpaceId, channelId);
+          const snap = await loadSnapshot(activeSpaceId);
+          if (activeChannelId === channelId) {
+            setActiveChannelId(snap.channels.find((c) => c.kind === "Text")?.id ?? null);
+          }
+          showToast("Channel deleted");
+        }}
+      />
+
+      <CreatePollModal
+        open={pollModalOpen}
+        onClose={() => setPollModalOpen(false)}
+        onCreate={handleCreatePoll}
+      />
+
+      <ServerSettingsModal
+        open={serverSettings.open}
+        initialTab={serverSettings.tab}
+        space={srvSettingsSpace}
+        roles={srvSettingsSnap?.roles ?? []}
+        members={srvSettingsSnap?.members ?? []}
+        profiles={boot.profiles}
+        localUserId={boot.user_id}
+        myPermissions={srvSettingsSnap?.my_permissions ?? currentPermissions}
+        onClose={() => setServerSettings((p) => ({ ...p, open: false }))}
+        onUpdateSpace={async (name, description, vanitySlug) => {
+          if (!srvSettingsSpace) return;
+          const updated = await apiUpdateSpace(srvSettingsSpace.id, name, description, vanitySlug);
+          setBoot((prev) =>
+            prev
+              ? { ...prev, spaces: prev.spaces.map((s) => (s.id === updated.id ? updated : s)) }
+              : prev
+          );
+        }}
+        onLeaveSpace={async () => {
+          if (srvSettingsSpace) await handleLeaveSpace(srvSettingsSpace);
+        }}
+        onUpsertRole={async (roleId, name, colorRgb, hoisted, position, permissionsMask, mentionable) => {
+          if (!srvSettingsSpace) throw new Error("No server selected");
+          const saved = await apiUpsertGuildRole(
+            srvSettingsSpace.id,
+            roleId,
+            name,
+            colorRgb,
+            hoisted,
+            position,
+            permissionsMask,
+            mentionable
+          );
+          await loadSnapshot(srvSettingsSpace.id);
+          return saved;
+        }}
+        onDeleteRole={async (roleId) => {
+          if (!srvSettingsSpace) return;
+          await apiDeleteGuildRole(srvSettingsSpace.id, roleId);
+          await loadSnapshot(srvSettingsSpace.id);
+        }}
+        onSetMemberRoles={async (targetUserId, roleIds) => {
+          if (!srvSettingsSpace) return;
+          await apiSetMemberGuildRoles(srvSettingsSpace.id, targetUserId, roleIds);
+          await loadSnapshot(srvSettingsSpace.id);
+        }}
+        onKickMember={async (targetUserId) => {
+          if (!srvSettingsSpace) return;
+          await apiKickMember(srvSettingsSpace.id, targetUserId);
+          await loadSnapshot(srvSettingsSpace.id);
+        }}
+        onToast={showToast}
+      />
 
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
 

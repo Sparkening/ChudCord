@@ -10,6 +10,7 @@ interface FriendsViewProps {
   profiles: Record<string, UserProfile>;
   localUserId: string;
   onStartDm: (userId: string) => void;
+  onOpenAddFriend: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -17,6 +18,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
   profiles,
   localUserId,
   onStartDm,
+  onOpenAddFriend,
   onToast,
 }) => {
   const [tab, setTab] = useState<"online" | "all">("online");
@@ -60,7 +62,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
         <button
           className="btn-brand"
           style={{ marginLeft: 4 }}
-          onClick={() => onToast("Paste a chudcord://user/... ticket to add a friend (Phase 3)")}
+          onClick={onOpenAddFriend}
         >
           Add Friend
         </button>

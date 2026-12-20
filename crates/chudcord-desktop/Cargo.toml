@@ -22,6 +22,7 @@ chudcord-core.workspace = true
 chudcord-media.workspace = true
 chudcord-net.workspace = true
 chudcord-storage.workspace = true
+iroh.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = "2"

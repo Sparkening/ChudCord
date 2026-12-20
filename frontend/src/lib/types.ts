@@ -205,14 +205,130 @@ export interface AppConfig {
   };
 }
 
+export const PERMISSIONS = {
+  VIEW_CHANNELS: 1,
+  SEND_MESSAGES: 2,
+  MANAGE_MESSAGES: 4,
+  MANAGE_CHANNELS: 8,
+  MANAGE_ROLES: 16,
+  MANAGE_GUILD: 32,
+  KICK_MEMBERS: 64,
+  CONNECT_VOICE: 128,
+  SPEAK_VOICE: 256,
+  STREAM_VIDEO: 512,
+  USE_SOUNDBOARD: 1024,
+  MANAGE_EXPRESSIONS: 2048,
+  CREATE_THREADS: 4096,
+  ADMINISTRATOR: 2147483648,
+  DEFAULT_MEMBER_PERMISSIONS: 1 | 2 | 128 | 256 | 512 | 1024 | 4096,
+} as const;
+
+export const PERMISSION_LIST: { key: keyof typeof PERMISSIONS; label: string; desc: string }[] = [
+  { key: "VIEW_CHANNELS", label: "View Channels", desc: "Read channels and see message history" },
+  { key: "SEND_MESSAGES", label: "Send Messages", desc: "Post messages, replies, and polls" },
+  { key: "CREATE_THREADS", label: "Create Threads", desc: "Start threads on channels and messages" },
+  { key: "MANAGE_MESSAGES", label: "Manage Messages", desc: "Pin, unpin, and remove other members' messages" },
+  { key: "MANAGE_CHANNELS", label: "Manage Channels", desc: "Create, edit, and delete channels and categories" },
+  { key: "MANAGE_ROLES", label: "Manage Roles", desc: "Create, edit, delete, and assign guild roles" },
+  { key: "MANAGE_GUILD", label: "Manage Server", desc: "Edit server name, description, and vanity invite" },
+  { key: "KICK_MEMBERS", label: "Kick Members", desc: "Remove members and rotate the Space encryption key" },
+  { key: "CONNECT_VOICE", label: "Connect Voice", desc: "Join voice and stage channels" },
+  { key: "SPEAK_VOICE", label: "Speak Voice", desc: "Transmit audio in voice channels" },
+  { key: "STREAM_VIDEO", label: "Stream Video", desc: "Share screen and webcam up to 4K 60fps" },
+  { key: "USE_SOUNDBOARD", label: "Use Soundboard", desc: "Play soundboard clips in voice channels" },
+  { key: "MANAGE_EXPRESSIONS", label: "Manage Expressions", desc: "Manage custom emojis, stickers, and sounds" },
+  { key: "ADMINISTRATOR", label: "Administrator", desc: "Grants every permission in this server" },
+];
+
+export function hasPermission(mask: number | string | undefined, flag: number): boolean {
+  if (mask === undefined) return false;
+  try {
+    const m = BigInt(mask);
+    const f = BigInt(flag);
+    const admin = BigInt(PERMISSIONS.ADMINISTRATOR);
+    return (m & admin) !== 0n || (m & f) === f;
+  } catch {
+    return false;
+  }
+}
+
+export function togglePermissionFlag(mask: number, flag: number): number {
+  const m = BigInt(mask);
+  const f = BigInt(flag);
+  const next = (m & f) === f ? m & ~f : m | f;
+  return Number(next & 0xffffffffn);
+}
+
+export interface SpaceMemberProfile {
+  nickname: string | null;
+  avatar_blob: string | null;
+  banner_blob: string | null;
+  bio: string | null;
+  avatar_decoration: string | null;
+  profile_frame: string | null;
+  updated_at_ms: number;
+}
+
+export interface PollOption {
+  text: string;
+  emoji: string | null;
+}
+
+export interface Poll {
+  id: string;
+  space_id: string;
+  channel_id: string;
+  message_id: string;
+  question: string;
+  options: PollOption[];
+  allow_multiselect: boolean;
+  expires_at_ms: number | null;
+  closed: boolean;
+  created_at_ms: number;
+  votes: Record<string, string[]>;
+}
+
+export interface TypingPeerState {
+  space_id: string;
+  channel_id: string;
+  user_id: string;
+  typing_style: string | null;
+  custom_typing_text: string | null;
+  expires_at_ms: number;
+}
+
+export interface SpaceSyncedPayload {
+  space_id: string;
+  new_events: number;
+  spaces: Space[];
+  profiles: Record<string, UserProfile>;
+  snapshot: SpaceSnapshot;
+}
+
+export interface TypingEventPayload {
+  space_id: string;
+  channel_id: string;
+  user_id: string;
+  typing_style: string | null;
+  custom_typing_text: string | null;
+}
+
+export interface PresenceEventPayload {
+  user_id: string;
+  presence: PresenceStatus;
+}
+
 export interface BootstrapState {
   user_id: string;
   device_id: string;
+  endpoint_id?: string;
   profile: UserProfile;
   config: AppConfig;
   spaces: Space[];
   folders: ServerFolder[];
   profiles: Record<string, UserProfile>;
+  live_presences?: Record<string, PresenceStatus>;
+  known_contacts?: Member[];
 }
 
 export interface SpaceSnapshot {
@@ -221,6 +337,8 @@ export interface SpaceSnapshot {
   roles: GuildRole[];
   messages: Record<string, ChatMessage[]>;
   pinned_messages: Record<string, ChatMessage[]>;
+  polls?: Record<string, Poll[]>;
+  my_permissions?: number;
 }
 
 export interface ContextMenuItem {
