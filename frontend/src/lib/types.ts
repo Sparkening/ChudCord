@@ -69,6 +69,7 @@ export interface Space {
   description: string;
   icon_blob: string | null;
   banner_blob: string | null;
+  splash_blob: string | null;
   vanity_slug: string | null;
   owner_id: string;
   is_dm: boolean;
@@ -137,6 +138,69 @@ export interface EmbedPreview {
   color?: string;
 }
 
+export interface AttachmentRef {
+  hash: string;
+  filename: string;
+  mime: string;
+  size_bytes: number;
+}
+
+export interface StagedAttachment extends AttachmentRef {
+  animated: boolean;
+  previewDataUrl?: string;
+}
+
+export interface CustomEmoji {
+  id: string;
+  space_id: string;
+  name: string;
+  blob_hash: string;
+  mime: string;
+  animated: boolean;
+  created_by: string;
+  created_at_ms: number;
+}
+
+export interface CustomSticker {
+  id: string;
+  space_id: string;
+  name: string;
+  description: string;
+  tags: string;
+  blob_hash: string;
+  mime: string;
+  animated: boolean;
+  created_by: string;
+  created_at_ms: number;
+}
+
+export type BlobTransferState = "Pending" | "InProgress" | "Paused" | "Completed" | "Failed";
+
+export interface BlobTransferRecord {
+  blob_hash: string;
+  space_id: string | null;
+  filename: string;
+  total_bytes: number;
+  chunk_size: number;
+  total_chunks: number;
+  completed_chunks: number;
+  state: BlobTransferState;
+  updated_at_ms: number;
+}
+
+export interface BlobProgressEvent {
+  hash: string;
+  space_id: string | null;
+  filename: string;
+  bytes_transferred: number;
+  total_bytes: number;
+  speed_bps: number;
+  completed_chunks: number;
+  total_chunks: number;
+  state: BlobTransferState;
+  error: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   space_id: string;
@@ -144,7 +208,7 @@ export interface ChatMessage {
   author_id: string;
   content: string;
   reply_to: string | null;
-  attachments: { hash: string; filename: string; mime: string; size_bytes: number }[];
+  attachments: AttachmentRef[];
   reactions: Record<string, string[]>;
   super_reactions: Record<string, string[]>;
   pinned: boolean;
@@ -303,6 +367,8 @@ export interface SpaceSyncedPayload {
   spaces: Space[];
   profiles: Record<string, UserProfile>;
   snapshot: SpaceSnapshot;
+  custom_emojis?: CustomEmoji[];
+  custom_stickers?: CustomSticker[];
 }
 
 export interface TypingEventPayload {
@@ -329,6 +395,9 @@ export interface BootstrapState {
   profiles: Record<string, UserProfile>;
   live_presences?: Record<string, PresenceStatus>;
   known_contacts?: Member[];
+  custom_emojis?: CustomEmoji[];
+  custom_stickers?: CustomSticker[];
+  active_transfers?: BlobTransferRecord[];
 }
 
 export interface SpaceSnapshot {

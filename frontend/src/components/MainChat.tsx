@@ -4,36 +4,59 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   BarChart3,
   Copy,
+  Download,
+  ExternalLink,
+  FileArchive,
   Hash,
   ImagePlus,
   MessageSquare,
   MoreHorizontal,
+  Pause,
   Pencil,
   Pin,
+  Play,
   PlusCircle,
   Radio,
   Reply,
+  RotateCcw,
   Search,
   Send,
   Smile,
   Trash2,
   Users,
+  Wand2,
   X,
   Zap,
 } from "lucide-react";
-import { formatDateDivider, formatTime, rgbHex } from "../lib/bridge";
+import {
+  apiOpenBlobInSystem,
+  apiPickFiles,
+  apiSaveBlobAs,
+  blobUrl,
+  formatBytes,
+  formatDateDivider,
+  formatTime,
+  rgbHex,
+} from "../lib/bridge";
 import { displayNameClass } from "../lib/customization";
 import { EASE_FLUID, TRANSITION_EXIT } from "../lib/motion";
 import { Avatar } from "./Avatar";
+import { ExpressionPicker } from "./ExpressionPicker";
 import {
   PERMISSIONS,
   hasPermission,
+  type AttachmentRef,
+  type BlobProgressEvent,
   type Channel,
   type ChatMessage,
   type ContextMenuItem,
+  type CustomEmoji,
+  type CustomSticker,
   type GuildRole,
   type Member,
   type Poll,
+  type Space,
+  type StagedAttachment,
   type TypingPeerState,
   type UserProfile,
 } from "../lib/types";
@@ -42,6 +65,7 @@ const MAX_MSG_CHARS = 8000;
 
 interface MainChatProps {
   spaceId: string;
+  spaces: Space[];
   channel: Channel | null;
   messages: ChatMessage[];
   pinnedMessages: ChatMessage[];
@@ -49,6 +73,13 @@ interface MainChatProps {
   members: Member[];
   roles: GuildRole[];
   profiles: Record<string, UserProfile>;
+  customEmojis: CustomEmoji[];
+  customStickers: CustomSticker[];
+  blobRevisions: Record<string, number>;
+  blobTransfers: Record<string, BlobProgressEvent>;
+  localBlobs: Record<string, boolean>;
+  stagedAttachments: StagedAttachment[];
+  isDragHover: boolean;
   localUserId: string;
   myPermissions: number;
   typingPeers: TypingPeerState[];
@@ -57,7 +88,13 @@ interface MainChatProps {
   isDm: boolean;
   dmAvatarSeed?: string | null;
   onToggleMemberList: () => void;
-  onSendMessage: (content: string, replyTo: string | null) => Promise<void>;
+  onSendMessage: (content: string, replyTo: string | null, attachments?: AttachmentRef[]) => Promise<void>;
+  onStageAttachments: (items: StagedAttachment[]) => void;
+  onRemoveStagedAttachment: (hash: string) => void;
+  onOpenRemix: (src: string | null, filename: string) => void;
+  onStartDownload: (spaceId: string, att: AttachmentRef) => void;
+  onPauseDownload: (hash: string) => void;
+  onCancelDownload: (hash: string) => void;
   onEditMessage: (messageId: string, newContent: string) => Promise<void>;
   onDeleteMessage: (messageId: string) => Promise<void>;
   onTogglePin: (messageId: string, pinned: boolean) => Promise<void>;
@@ -83,8 +120,24 @@ const SpoilerSpan: React.FC<{ text: string }> = ({ text }) => {
   );
 };
 
-function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
-  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\|\|[^|]+\|\||https?:\/\/\S+)/g);
+function isOnlyCustomEmojis(content: string, emojiMap: Map<string, CustomEmoji>): boolean {
+  const trimmed = content.trim();
+  if (!trimmed) return false;
+  const parts = trimmed.split(/\s+/);
+  return parts.length >= 1 && parts.length <= 5 && parts.every((p) => {
+    const m = /^:([a-zA-Z0-9_]+):$/.exec(p);
+    return !!m && emojiMap.has(m[1].toLowerCase());
+  });
+}
+
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  emojiMap: Map<string, CustomEmoji>,
+  blobRevisions: Record<string, number>,
+  jumbo = false
+): React.ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\|\|[^|]+\|\||https?:\/\/\S+|:[a-zA-Z0-9_]+:)/g);
   return tokens.map((tok, i) => {
     const key = `${keyPrefix}-${i}`;
     if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
@@ -113,19 +166,47 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
         </a>
       );
     }
+    if (/^:[a-zA-Z0-9_]+:$/.test(tok)) {
+      const name = tok.slice(1, -1).toLowerCase();
+      const ce = emojiMap.get(name);
+      if (ce) {
+        const src = blobUrl(ce.blob_hash, blobRevisions[ce.blob_hash]);
+        if (src) {
+          return (
+            <img
+              key={key}
+              src={src}
+              alt={tok}
+              title={tok}
+              className={`inline-custom-emoji${jumbo ? " jumbo" : ""}`}
+            />
+          );
+        }
+      }
+    }
     return <React.Fragment key={key}>{tok}</React.Fragment>;
   });
 }
 
-function renderRichContent(content: string, onToast: (msg: string) => void): React.ReactNode {
+function renderRichContent(
+  content: string,
+  emojiMap: Map<string, CustomEmoji>,
+  blobRevisions: Record<string, number>,
+  onToast: (msg: string) => void
+): React.ReactNode {
+  const jumbo = isOnlyCustomEmojis(content, emojiMap);
   const parts = content.split(/```(\w+)?\n?([\s\S]*?)```/g);
-  if (parts.length === 1) return renderInline(content, "p");
+  if (parts.length === 1) return renderInline(content, "p", emojiMap, blobRevisions, jumbo);
 
   const nodes: React.ReactNode[] = [];
   for (let i = 0; i < parts.length; i += 3) {
     const text = parts[i];
     if (text) {
-      nodes.push(<React.Fragment key={`t-${i}`}>{renderInline(text, `t-${i}`)}</React.Fragment>);
+      nodes.push(
+        <React.Fragment key={`t-${i}`}>
+          {renderInline(text, `t-${i}`, emojiMap, blobRevisions, false)}
+        </React.Fragment>
+      );
     }
     if (i + 2 < parts.length) {
       const lang = parts[i + 1] || "text";
@@ -181,6 +262,8 @@ const TypingGlyph: React.FC<{ styleId?: string | null }> = ({ styleId }) => {
 };
 
 export const MainChat: React.FC<MainChatProps> = ({
+  spaceId,
+  spaces,
   channel,
   messages,
   pinnedMessages,
@@ -188,6 +271,13 @@ export const MainChat: React.FC<MainChatProps> = ({
   members,
   roles,
   profiles,
+  customEmojis,
+  customStickers,
+  blobRevisions,
+  blobTransfers,
+  localBlobs,
+  stagedAttachments,
+  isDragHover,
   localUserId,
   myPermissions,
   typingPeers,
@@ -197,6 +287,12 @@ export const MainChat: React.FC<MainChatProps> = ({
   dmAvatarSeed,
   onToggleMemberList,
   onSendMessage,
+  onStageAttachments,
+  onRemoveStagedAttachment,
+  onOpenRemix,
+  onStartDownload,
+  onPauseDownload,
+  onCancelDownload,
   onEditMessage,
   onDeleteMessage,
   onTogglePin,
@@ -215,12 +311,47 @@ export const MainChat: React.FC<MainChatProps> = ({
   const [showPins, setShowPins] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [poppedRx, setPoppedRx] = useState<string | null>(null);
+  const [exprOpen, setExprOpen] = useState(false);
+  const [exprMode, setExprMode] = useState<"composer" | "reaction">("composer");
+  const [exprReactMsgId, setExprReactMsgId] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ src: string; filename: string; hash: string } | null>(null);
+  const [htmlDragOver, setHtmlDragOver] = useState(false);
+  const [acIndex, setAcIndex] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastTypingSentRef = useRef<number>(0);
   const localProfile = profiles[localUserId];
   const canManageMessages = hasPermission(myPermissions, PERMISSIONS.MANAGE_MESSAGES);
   const canCreateThreads = hasPermission(myPermissions, PERMISSIONS.CREATE_THREADS);
   const canSendMessages = hasPermission(myPermissions, PERMISSIONS.SEND_MESSAGES);
+
+  const emojiByName = useMemo(() => {
+    const map = new Map<string, CustomEmoji>();
+    for (const ce of customEmojis) {
+      map.set(ce.name.toLowerCase(), ce);
+    }
+    return map;
+  }, [customEmojis]);
+
+  const spaceNameMap = useMemo(
+    () => new Map(spaces.map((s) => [s.id, s.name])),
+    [spaces]
+  );
+
+  // :shortcode: autocomplete detection
+  const acMatch = useMemo(() => {
+    const m = /(?:^|\s):([a-zA-Z0-9_]{1,})$/.exec(draft);
+    if (!m) return null;
+    const query = m[1].toLowerCase();
+    const matches = customEmojis.filter((ce) => ce.name.toLowerCase().includes(query)).slice(0, 8);
+    if (matches.length === 0) return null;
+    return { tokenLen: m[1].length + 1, matches };
+  }, [draft, customEmojis]);
+
+  const insertAutocompleteEmoji = (ce: CustomEmoji) => {
+    if (!acMatch) return;
+    setDraft((prev) => `${prev.slice(0, prev.length - acMatch.tokenLen)}:${ce.name}: `);
+    setAcIndex(0);
+  };
 
   const memberByUserId = useMemo(
     () => new Map(members.map((m) => [m.user_id, m])),
@@ -270,17 +401,38 @@ export const MainChat: React.FC<MainChatProps> = ({
   });
 
   const handleSubmit = async () => {
-    if (!draft.trim() || !channel) return;
+    if ((!draft.trim() && stagedAttachments.length === 0) || !channel) return;
     const text = draft;
     const rep = replyTarget?.id ?? null;
+    const atts: AttachmentRef[] = stagedAttachments.map((a) => ({
+      hash: a.hash,
+      filename: a.filename,
+      mime: a.mime,
+      size_bytes: a.size_bytes,
+    }));
     setDraft("");
     setReplyTarget(null);
-    await onSendMessage(text, rep);
+    for (const a of stagedAttachments) onRemoveStagedAttachment(a.hash);
+    await onSendMessage(text, rep, atts.length > 0 ? atts : undefined);
     requestAnimationFrame(() => {
       if (scrollRef.current) {
         scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
       }
     });
+  };
+
+  const renderReactionGlyph = (emoji: string) => {
+    const m = /^:([a-zA-Z0-9_]+):$/.exec(emoji);
+    if (m) {
+      const ce = emojiByName.get(m[1].toLowerCase());
+      if (ce) {
+        const src = blobUrl(ce.blob_hash, blobRevisions[ce.blob_hash]);
+        if (src) {
+          return <img src={src} alt={emoji} className="reaction-custom-emoji" />;
+        }
+      }
+    }
+    return <span>{emoji}</span>;
   };
 
   if (!channel) {
@@ -345,7 +497,60 @@ export const MainChat: React.FC<MainChatProps> = ({
         </div>
       </div>
 
-      <div className="main-body-row">
+      <div
+        className="main-body-row"
+        style={{ position: "relative" }}
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types.includes("Files")) {
+            e.preventDefault();
+            setHtmlDragOver(true);
+          }
+        }}
+        onDragLeave={() => setHtmlDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setHtmlDragOver(false);
+          const files = Array.from(e.dataTransfer?.files ?? []);
+          if (files.length === 0) return;
+          void Promise.all(
+            files.map(
+              (f) =>
+                new Promise<StagedAttachment>((res) => {
+                  const reader = new FileReader();
+                  reader.onload = () => {
+                    const dataUrl = String(reader.result || "");
+                    res({
+                      hash: dataUrl || `drop-${Date.now()}-${f.name}`,
+                      filename: f.name,
+                      mime: f.type || "application/octet-stream",
+                      size_bytes: f.size,
+                      animated: f.type === "image/gif",
+                      previewDataUrl: f.type.startsWith("image/") ? dataUrl : undefined,
+                    });
+                  };
+                  reader.readAsDataURL(f);
+                })
+            )
+          ).then(onStageAttachments);
+        }}
+      >
+        <AnimatePresence>
+          {(isDragHover || htmlDragOver) && (
+            <motion.div
+              key="dnd-overlay"
+              className="drag-drop-overlay"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1, transition: { duration: 0.14 } }}
+              exit={{ opacity: 0, transition: { duration: 0.12 } }}
+            >
+              <div className="drag-drop-card">
+                <Download size={28} color="var(--brand)" />
+                <strong>Drop files to send over P2P</strong>
+                <span>Streamed straight from disk in 256 KiB BLAKE3 chunks — 1 GB+ supported.</span>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
         <div className="chat-column">
           <AnimatePresence>
             {showPins && (
@@ -560,6 +765,17 @@ export const MainChat: React.FC<MainChatProps> = ({
                           </button>
                           <button
                             className="msg-toolbar-btn"
+                            title="Add Reaction (Global Custom & Unicode)"
+                            onClick={() => {
+                              setExprMode("reaction");
+                              setExprReactMsgId(msg.id);
+                              setExprOpen(true);
+                            }}
+                          >
+                            <Smile size={14} />
+                          </button>
+                          <button
+                            className="msg-toolbar-btn"
                             title="Reply"
                             onClick={() => setReplyTarget(msg)}
                           >
@@ -621,6 +837,7 @@ export const MainChat: React.FC<MainChatProps> = ({
                               name={authorName}
                               seed={msg.author_id}
                               blobHash={authorAvatarBlob}
+                              blobRev={authorAvatarBlob ? blobRevisions[authorAvatarBlob] : undefined}
                               size={40}
                               decoration={authorDecoration}
                             />
@@ -707,11 +924,169 @@ export const MainChat: React.FC<MainChatProps> = ({
                             </div>
                           ) : (
                             <>
-                              {renderRichContent(msg.content, onToast)}
+                              {msg.content && renderRichContent(msg.content, emojiByName, blobRevisions, onToast)}
                               {msg.edited_at_ms && <span className="msg-edited">(edited)</span>}
                             </>
                           )}
                         </div>
+
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="msg-attachments">
+                            {msg.attachments.map((att) => {
+                              const rev = blobRevisions[att.hash];
+                              const src = blobUrl(att.hash, rev);
+                              const prog = blobTransfers[att.hash];
+                              const isLocal =
+                                localBlobs[att.hash] ||
+                                att.hash.startsWith("data:") ||
+                                att.hash.startsWith("http") ||
+                                prog?.state === "Completed";
+                              const isImg = att.mime.startsWith("image/");
+                              const isVideo = att.mime.startsWith("video/");
+                              const isAudio = att.mime.startsWith("audio/");
+
+                              if (isImg && isLocal && src) {
+                                return (
+                                  <div key={att.hash} className="attachment-image-wrap">
+                                    <img
+                                      src={src}
+                                      alt={att.filename}
+                                      className="attachment-image"
+                                      onClick={() => setLightbox({ src, filename: att.filename, hash: att.hash })}
+                                    />
+                                    <div className="attachment-img-actions">
+                                      <button
+                                        className="msg-toolbar-btn"
+                                        title="Remix Image"
+                                        onClick={() => onOpenRemix(src, att.filename)}
+                                      >
+                                        <Wand2 size={13} />
+                                      </button>
+                                      <button
+                                        className="msg-toolbar-btn"
+                                        title="Save As"
+                                        onClick={() => {
+                                          void apiSaveBlobAs(att.hash, att.filename).then((saved) => {
+                                            if (saved) onToast(`Saved ${att.filename}`);
+                                          });
+                                        }}
+                                      >
+                                        <Download size={13} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              }
+
+                              if (isVideo && isLocal && src) {
+                                return (
+                                  <div key={att.hash} className="attachment-media-wrap">
+                                    <video src={src} controls preload="metadata" className="attachment-video" />
+                                    <div className="attachment-media-meta">
+                                      <span>{att.filename} · {formatBytes(att.size_bytes)}</span>
+                                      <button className="titlebar-btn" title="Save As" onClick={() => void apiSaveBlobAs(att.hash, att.filename)}>
+                                        <Download size={13} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              }
+
+                              if (isAudio && isLocal && src) {
+                                return (
+                                  <div key={att.hash} className="attachment-card">
+                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%" }}>
+                                      <span style={{ fontWeight: 600, fontSize: 13 }}>{att.filename}</span>
+                                      <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{formatBytes(att.size_bytes)}</span>
+                                    </div>
+                                    <audio src={src} controls style={{ width: "100%", height: 32 }} />
+                                  </div>
+                                );
+                              }
+
+                              const totalBytes = prog?.total_bytes || att.size_bytes;
+                              const doneBytes = prog?.bytes_transferred || 0;
+                              const pct = totalBytes > 0 ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : 0;
+                              const state = prog?.state ?? (isLocal ? "Completed" : "Pending");
+
+                              return (
+                                <div key={att.hash} className="attachment-card">
+                                  <div className="attachment-card-top">
+                                    <FileArchive size={28} color="var(--brand)" />
+                                    <div className="attachment-file-meta">
+                                      <div className="attachment-filename">{att.filename}</div>
+                                      <div className="attachment-filesize">
+                                        {formatBytes(att.size_bytes)}
+                                        {state === "InProgress" && prog && (
+                                          <> · {pct}% · {formatBytes(prog.speed_bps)}/s</>
+                                        )}
+                                        {state === "Paused" && <> · Paused ({pct}%)</>}
+                                        {state === "Failed" && (
+                                          <span style={{ color: "var(--danger)" }}>
+                                            {" "}· {prog?.error || "Failed"}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="attachment-actions">
+                                      {state === "InProgress" && (
+                                        <>
+                                          <button className="header-icon-btn" title="Pause transfer" onClick={() => onPauseDownload(att.hash)}>
+                                            <Pause size={15} />
+                                          </button>
+                                          <button className="header-icon-btn" title="Cancel transfer" onClick={() => onCancelDownload(att.hash)}>
+                                            <X size={15} />
+                                          </button>
+                                        </>
+                                      )}
+                                      {(state === "Paused" || state === "Failed") && (
+                                        <>
+                                          <button className="header-icon-btn" title={state === "Paused" ? "Resume transfer" : "Retry transfer"} onClick={() => onStartDownload(spaceId, att)}>
+                                            {state === "Paused" ? <Play size={15} /> : <RotateCcw size={15} />}
+                                          </button>
+                                          <button className="header-icon-btn" title="Cancel transfer" onClick={() => onCancelDownload(att.hash)}>
+                                            <X size={15} />
+                                          </button>
+                                        </>
+                                      )}
+                                      {state === "Pending" && !isLocal && (
+                                        <button className="btn-brand" style={{ padding: "5px 10px", fontSize: 12, display: "inline-flex", alignItems: "center", gap: 4 }} onClick={() => onStartDownload(spaceId, att)}>
+                                          <Download size={13} /> Download
+                                        </button>
+                                      )}
+                                      {isLocal && (
+                                        <>
+                                          <button className="header-icon-btn" title="Open file" onClick={() => void apiOpenBlobInSystem(att.hash, att.filename)}>
+                                            <ExternalLink size={15} />
+                                          </button>
+                                          <button
+                                            className="header-icon-btn"
+                                            title="Save As"
+                                            onClick={() => {
+                                              void apiSaveBlobAs(att.hash, att.filename).then((saved) => {
+                                                if (saved) onToast(`Saved ${att.filename}`);
+                                              });
+                                            }}
+                                          >
+                                            <Download size={15} />
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {(state === "InProgress" || state === "Paused") && (
+                                    <div className="attachment-progress-track">
+                                      <div
+                                        className={`attachment-progress-fill${state === "Paused" ? " paused" : ""}`}
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
 
                         {poll && (
                           <div className="poll-card">
@@ -792,7 +1167,7 @@ export const MainChat: React.FC<MainChatProps> = ({
                                   className={`reaction-chip${users.includes(localUserId) ? " active" : ""}${poppedRx === popKey ? " pop" : ""}`}
                                   onClick={() => handleToggleRxWithPop(msg.id, emoji, false)}
                                 >
-                                  <span>{emoji}</span>
+                                  {renderReactionGlyph(emoji)}
                                   <span>{users.length}</span>
                                 </button>
                               );
@@ -806,7 +1181,7 @@ export const MainChat: React.FC<MainChatProps> = ({
                                   title="Super Reaction"
                                   onClick={() => handleToggleRxWithPop(msg.id, emoji, true)}
                                 >
-                                  <span>{emoji}</span>
+                                  {renderReactionGlyph(emoji)}
                                   <span>{users.length}</span>
                                 </button>
                               );
@@ -822,6 +1197,116 @@ export const MainChat: React.FC<MainChatProps> = ({
           </AnimatePresence>
 
           <div className="composer-wrap">
+            {/* :shortcode: Autocomplete Popup */}
+            <AnimatePresence>
+              {acMatch && (
+                <motion.div
+                  key="emoji-ac"
+                  className="emoji-autocomplete"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0, transition: { duration: 0.14, ease: EASE_FLUID } }}
+                  exit={{ opacity: 0, y: 4, transition: TRANSITION_EXIT }}
+                >
+                  {acMatch.matches.map((ce, idx) => {
+                    const src = blobUrl(ce.blob_hash, blobRevisions[ce.blob_hash]);
+                    return (
+                      <button
+                        key={ce.id}
+                        className={`emoji-ac-row${idx === acIndex % acMatch.matches.length ? " active" : ""}`}
+                        onMouseEnter={() => setAcIndex(idx)}
+                        onClick={() => insertAutocompleteEmoji(ce)}
+                      >
+                        {src && <img src={src} alt={ce.name} style={{ width: 20, height: 20, objectFit: "contain" }} />}
+                        <span style={{ fontWeight: 600 }}>:{ce.name}:</span>
+                        <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-muted)" }}>
+                          {spaceNameMap.get(ce.space_id) ?? "Global"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {/* Staged Attachments Tray */}
+            <AnimatePresence>
+              {stagedAttachments.length > 0 && (
+                <motion.div
+                  key="staged-tray"
+                  className="composer-attachments-tray"
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: "auto", transition: { duration: 0.18, ease: EASE_FLUID } }}
+                  exit={{ opacity: 0, height: 0, transition: TRANSITION_EXIT }}
+                >
+                  {stagedAttachments.map((att) => {
+                    const isImg = att.mime.startsWith("image/");
+                    const thumb = att.previewDataUrl ?? (isImg ? blobUrl(att.hash, blobRevisions[att.hash]) : null);
+                    return (
+                      <div key={att.hash} className="staged-att-card">
+                        <div className="staged-att-thumb">
+                          {thumb ? (
+                            <img src={thumb} alt={att.filename} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                          ) : (
+                            <FileArchive size={28} color="var(--brand)" />
+                          )}
+                        </div>
+                        <div className="staged-att-name" title={att.filename}>{att.filename}</div>
+                        <div className="staged-att-size">{formatBytes(att.size_bytes)}</div>
+                        <div className="staged-att-actions">
+                          {isImg && (
+                            <button
+                              className="msg-toolbar-btn"
+                              title="Remix Image"
+                              onClick={() => onOpenRemix(thumb, att.filename)}
+                            >
+                              <Wand2 size={12} />
+                            </button>
+                          )}
+                          <button
+                            className="msg-toolbar-btn"
+                            title="Remove"
+                            onClick={() => onRemoveStagedAttachment(att.hash)}
+                          >
+                            <Trash2 size={12} color="var(--danger)" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {/* Unified Global Expression Picker */}
+            <ExpressionPicker
+              open={exprOpen}
+              mode={exprMode}
+              spaces={spaces}
+              customEmojis={customEmojis}
+              customStickers={customStickers}
+              blobRevisions={blobRevisions}
+              onClose={() => setExprOpen(false)}
+              onSelectEmoji={(token, isSuper) => {
+                if (exprMode === "reaction" && exprReactMsgId) {
+                  handleToggleRxWithPop(exprReactMsgId, token, isSuper);
+                } else {
+                  setDraft((prev) => `${prev}${prev && !prev.endsWith(" ") ? " " : ""}${token} `);
+                }
+              }}
+              onSendSticker={(sticker) => {
+                void onSendMessage("", replyTarget?.id ?? null, [
+                  {
+                    hash: sticker.blob_hash,
+                    filename: `${sticker.name}.${sticker.mime === "image/gif" ? "gif" : sticker.mime === "image/webp" ? "webp" : "png"}`,
+                    mime: sticker.mime,
+                    size_bytes: 0,
+                  },
+                ]);
+                setReplyTarget(null);
+              }}
+              onAttachGif={(att) => onStageAttachments([att])}
+            />
+
             {/* Compact overlay typing strip tucked cleanly above the composer (never pushes bottom edge!) */}
             <AnimatePresence>
               {(typingPeers.length > 0 || draft.trim().length > 0) && (
@@ -880,11 +1365,14 @@ export const MainChat: React.FC<MainChatProps> = ({
               )}
             </AnimatePresence>
 
-            <div className={`composer-box${replyTarget ? " with-reply" : ""}`}>
+            <div className={`composer-box${replyTarget || stagedAttachments.length > 0 ? " with-reply" : ""}`}>
               <button
                 className="header-icon-btn"
                 title="Upload 1 GB+ file via resumable P2P chunks"
-                onClick={() => onToast("1 GB+ resumable chunked uploads land in Phase 4!")}
+                onClick={async () => {
+                  const picked = await apiPickFiles(true, "all");
+                  if (picked.length > 0) onStageAttachments(picked);
+                }}
               >
                 <PlusCircle size={20} />
               </button>
@@ -900,6 +1388,7 @@ export const MainChat: React.FC<MainChatProps> = ({
                 value={draft}
                 onChange={(e) => {
                   setDraft(e.target.value);
+                  setAcIndex(0);
                   const now = Date.now();
                   if (e.target.value.trim() && now - lastTypingSentRef.current > 2500) {
                     lastTypingSentRef.current = now;
@@ -907,6 +1396,23 @@ export const MainChat: React.FC<MainChatProps> = ({
                   }
                 }}
                 onKeyDown={(e) => {
+                  if (acMatch) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setAcIndex((i) => (i + 1) % acMatch.matches.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setAcIndex((i) => (i - 1 + acMatch.matches.length) % acMatch.matches.length);
+                      return;
+                    }
+                    if (e.key === "Tab" || e.key === "Enter") {
+                      e.preventDefault();
+                      insertAutocompleteEmoji(acMatch.matches[acIndex % acMatch.matches.length]);
+                      return;
+                    }
+                  }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     void handleSubmit();
@@ -933,14 +1439,24 @@ export const MainChat: React.FC<MainChatProps> = ({
                 <button
                   className="header-icon-btn"
                   title="Image Remix (Crop, Draw, Text, Stickers)"
-                  onClick={() => onToast("Image Remix canvas editor lands in Phase 4!")}
+                  onClick={() => {
+                    const firstImg = stagedAttachments.find((a) => a.mime.startsWith("image/"));
+                    const src = firstImg
+                      ? firstImg.previewDataUrl ?? blobUrl(firstImg.hash, blobRevisions[firstImg.hash])
+                      : null;
+                    onOpenRemix(src, firstImg?.filename ?? "remix.png");
+                  }}
                 >
                   <ImagePlus size={18} />
                 </button>
                 <button
                   className="header-icon-btn"
-                  title="Emojis & Stickers"
-                  onClick={() => onToast("Global emoji & sticker picker lands in Phase 4!")}
+                  title="Emojis, Stickers & GIFs"
+                  onClick={() => {
+                    setExprMode("composer");
+                    setExprReactMsgId(null);
+                    setExprOpen((v) => !v);
+                  }}
                 >
                   <Smile size={19} />
                 </button>
@@ -948,7 +1464,7 @@ export const MainChat: React.FC<MainChatProps> = ({
                   className="header-icon-btn"
                   title="Send"
                   onClick={() => void handleSubmit()}
-                  style={{ color: draft.trim() ? "var(--brand)" : undefined }}
+                  style={{ color: draft.trim() || stagedAttachments.length > 0 ? "var(--brand)" : undefined }}
                 >
                   <Send size={17} />
                 </button>
@@ -957,6 +1473,58 @@ export const MainChat: React.FC<MainChatProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Fullscreen Image Lightbox */}
+      <AnimatePresence>
+        {lightbox && (
+          <motion.div
+            key="lightbox-bg"
+            className="lightbox-overlay"
+            role="dialog"
+            aria-label="Image Preview"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1, transition: { duration: 0.16 } }}
+            exit={{ opacity: 0, transition: TRANSITION_EXIT }}
+            onClick={() => setLightbox(null)}
+          >
+            <motion.div
+              className="lightbox-content"
+              initial={{ scale: 0.94, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1, transition: { duration: 0.2, ease: EASE_FLUID } }}
+              exit={{ scale: 0.95, opacity: 0, transition: TRANSITION_EXIT }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <img src={lightbox.src} alt={lightbox.filename} className="lightbox-img" />
+              <div className="lightbox-bar">
+                <span>{lightbox.filename}</span>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    className="btn-secondary"
+                    style={{ fontSize: 12, padding: "5px 10px", display: "inline-flex", alignItems: "center", gap: 5 }}
+                    onClick={() => {
+                      const target = lightbox;
+                      setLightbox(null);
+                      onOpenRemix(target.src, target.filename);
+                    }}
+                  >
+                    <Wand2 size={13} /> Remix
+                  </button>
+                  <button
+                    className="btn-brand"
+                    style={{ fontSize: 12, padding: "5px 10px", display: "inline-flex", alignItems: "center", gap: 5 }}
+                    onClick={() => void apiSaveBlobAs(lightbox.hash, lightbox.filename)}
+                  >
+                    <Download size={13} /> Save As
+                  </button>
+                  <button className="titlebar-btn" onClick={() => setLightbox(null)} aria-label="Close">
+                    <X size={18} />
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

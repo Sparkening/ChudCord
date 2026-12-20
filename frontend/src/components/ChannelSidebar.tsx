@@ -14,6 +14,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { Avatar } from "./Avatar";
+import { blobUrl } from "../lib/bridge";
 import { EASE_FLUID, SPRING_GLIDE, TRANSITION_EXIT } from "../lib/motion";
 import {
   PERMISSIONS,
@@ -37,13 +38,14 @@ interface ChannelSidebarProps {
   activeVoiceChannelId: string | null;
   localProfile: UserProfile;
   myPermissions: number;
+  blobRevisions?: Record<string, number>;
   onSelectChannel: (channel: Channel) => void;
   onSelectFriends: () => void;
   onSelectDm: (spaceId: string) => void;
   onOpenCreateChannel: (kind: ChannelKind) => void;
   onEditChannel: (channel: Channel) => void;
   onOpenInvite: () => void;
-  onOpenServerSettings: (tab?: "overview" | "roles" | "members") => void;
+  onOpenServerSettings: (tab?: "overview" | "roles" | "members" | "emojis" | "stickers") => void;
   onOpenDmConnect: (tab: "group" | "friend") => void;
   onOpenSettings: (tab?: string) => void;
   onContextMenu: (e: React.MouseEvent, items: ContextMenuItem[]) => void;
@@ -75,6 +77,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   activeVoiceChannelId,
   localProfile,
   myPermissions,
+  blobRevisions,
   onSelectChannel,
   onSelectFriends,
   onSelectDm,
@@ -366,18 +369,31 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
     );
   };
 
+  const bannerUrl = blobUrl(
+    activeSpace?.banner_blob,
+    activeSpace?.banner_blob ? blobRevisions?.[activeSpace.banner_blob] : undefined
+  );
+
   return (
     <aside className="channel-sidebar">
       <div
-        className="sidebar-header"
+        className={`sidebar-header${bannerUrl ? " has-banner" : ""}`}
         onClick={() => setDropdownOpen((v) => !v)}
       >
-        <span className="sidebar-header-title">
+        {bannerUrl && (
+          <>
+            <img src={bannerUrl} alt="" className="guild-banner-img" />
+            <span className="guild-banner-scrim" aria-hidden="true" />
+          </>
+        )}
+        <span className="sidebar-header-title" style={{ position: "relative", zIndex: 1 }}>
           {activeSpace?.name ?? "Guild"}
         </span>
         <ChevronDown
           size={16}
           style={{
+            position: "relative",
+            zIndex: 1,
             transform: dropdownOpen ? "rotate(180deg)" : "none",
             transition: "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
           }}

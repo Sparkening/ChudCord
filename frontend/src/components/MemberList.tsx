@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { rgbHex } from "../lib/bridge";
+import { blobUrl, rgbHex } from "../lib/bridge";
 import {
   displayNameClass,
   profileEffectClass,
@@ -19,6 +19,7 @@ interface MemberListProps {
   members: Member[];
   roles: GuildRole[];
   profiles: Record<string, UserProfile>;
+  blobRevisions?: Record<string, number>;
   localUserId: string;
   myPermissions: number;
   ownerId?: string;
@@ -33,6 +34,7 @@ export const MemberList: React.FC<MemberListProps> = ({
   members,
   roles,
   profiles,
+  blobRevisions,
   localUserId,
   myPermissions,
   ownerId,
@@ -125,6 +127,7 @@ export const MemberList: React.FC<MemberListProps> = ({
                   name={name}
                   seed={m.user_id}
                   blobHash={m.space_avatar_blob ?? p?.avatar_blob}
+                  blobRev={(m.space_avatar_blob ?? p?.avatar_blob) ? blobRevisions?.[(m.space_avatar_blob ?? p?.avatar_blob)!] : undefined}
                   size={32}
                   status={p?.presence ?? "Online"}
                   borderColor="var(--bg-members)"
@@ -150,14 +153,17 @@ export const MemberList: React.FC<MemberListProps> = ({
 
 interface DmProfilePanelProps {
   profile: UserProfile;
+  blobRevisions?: Record<string, number>;
   onOpenFullProfile: () => void;
 }
 
 export const DmProfilePanel: React.FC<DmProfilePanelProps> = ({
   profile,
+  blobRevisions,
   onOpenFullProfile,
 }) => {
   const effectCls = profileEffectClass(profile.profile_effect);
+  const bannerUrl = blobUrl(profile.banner_blob, profile.banner_blob ? blobRevisions?.[profile.banner_blob] : undefined);
   return (
     <aside
       className={`dm-profile-panel ${profileFrameClass(profile.profile_frame)}`}
@@ -169,14 +175,19 @@ export const DmProfilePanel: React.FC<DmProfilePanelProps> = ({
       {effectCls && <span className={effectCls} aria-hidden="true" />}
       <div
         className="dm-profile-banner"
-        style={{ background: profile.banner_color || "var(--brand)" }}
-      />
+        style={{ background: profile.banner_color || "var(--brand)", overflow: "hidden" }}
+      >
+        {bannerUrl && (
+          <img src={bannerUrl} alt="Banner" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+        )}
+      </div>
       <div className="dm-profile-body">
         <div style={{ marginTop: -38 }}>
           <Avatar
             name={profile.display_name}
             seed={profile.user_id}
             blobHash={profile.avatar_blob}
+            blobRev={profile.avatar_blob ? blobRevisions?.[profile.avatar_blob] : undefined}
             size={74}
             status={profile.presence}
             borderColor="var(--bg-members)"

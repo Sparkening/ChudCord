@@ -4,18 +4,23 @@ pub mod relay_tree;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chudcord_core::{
     crypto::{derive_dm_key, open_sealed_space_key, EncryptedEnvelope},
     events::{EventPayload, SyncEvent},
     identity::{LocalIdentity, UserId},
-    model::{BlobHash, ChannelId, PeerHint, PresenceStatus, SpaceId, UserProfile},
+    model::{
+        BlobHash, BlobTransferRecord, BlobTransferState, ChannelId, PeerHint, PresenceStatus,
+        SpaceId, UserProfile,
+    },
 };
 use chudcord_media::{
     DecodedVideoFrame, StreamAudioPacket, TileVideoDecoder, VideoPacket, VoiceEngine, VoicePacket,
 };
+use chudcord_storage::blobs::{chunk_count, DEFAULT_CHUNK_SIZE};
 use chudcord_storage::{BlobStore, Database};
 use iroh::{endpoint::presets, Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
@@ -29,6 +34,27 @@ use protocol::{
 use relay_tree::RelayTreeManager;
 
 const PEER_LIVENESS_TIMEOUT: Duration = Duration::from_secs(18);
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BlobProgressEvent {
+    pub hash: BlobHash,
+    pub space_id: Option<SpaceId>,
+    pub filename: String,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub completed_chunks: u32,
+    pub total_chunks: u32,
+    pub state: BlobTransferState,
+    pub error: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub enum NetEvent {
@@ -54,6 +80,7 @@ pub enum NetEvent {
     BlobFetched {
         hash: BlobHash,
     },
+    BlobProgress(BlobProgressEvent),
     TypingReceived {
         space_id: SpaceId,
         channel_id: ChannelId,
@@ -119,6 +146,7 @@ pub struct NetNode {
     broadcaster_tree: Arc<Mutex<RelayTreeManager>>,
     tier1_forward_targets: Arc<Mutex<HashMap<(SpaceId, UserId), Vec<PeerHint>>>>,
     video_decode_tx: mpsc::Sender<DecodeJob>,
+    transfer_controls: Arc<Mutex<HashMap<String, Arc<AtomicU8>>>>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -185,6 +213,7 @@ impl NetNode {
             broadcaster_tree: Arc::new(Mutex::new(RelayTreeManager::default())),
             tier1_forward_targets: Arc::new(Mutex::new(HashMap::new())),
             video_decode_tx,
+            transfer_controls: Arc::new(Mutex::new(HashMap::new())),
             shutdown_tx,
         };
 
@@ -1006,43 +1035,519 @@ impl NetNode {
         }
     }
 
-    pub async fn fetch_blob_from_space(
+    pub fn pause_blob_transfer(&self, hash: &BlobHash) {
+        if let Ok(map) = self.transfer_controls.lock() {
+            if let Some(ctrl) = map.get(&hash.0) {
+                ctrl.store(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn cancel_blob_transfer(&self, hash: &BlobHash) {
+        let mut signaled = false;
+        if let Ok(map) = self.transfer_controls.lock() {
+            if let Some(ctrl) = map.get(&hash.0) {
+                ctrl.store(2, Ordering::SeqCst);
+                signaled = true;
+            }
+        }
+        if !signaled {
+            self.blobs.remove_partial(hash);
+            let _ = self.db.delete_blob_transfer(hash);
+            let _ = self.events_tx.send(NetEvent::BlobProgress(BlobProgressEvent {
+                hash: hash.clone(),
+                space_id: None,
+                filename: hash.0.clone(),
+                bytes_transferred: 0,
+                total_bytes: 0,
+                speed_bps: 0,
+                completed_chunks: 0,
+                total_chunks: 0,
+                state: BlobTransferState::Failed,
+                error: Some("Cancelled".into()),
+            }));
+        }
+    }
+
+    fn emit_blob_progress(
+        &self,
+        hash: &BlobHash,
+        space_id: Option<&SpaceId>,
+        filename: &str,
+        bytes_transferred: u64,
+        total_bytes: u64,
+        speed_bps: u64,
+        completed_chunks: u32,
+        total_chunks: u32,
+        state: BlobTransferState,
+        error: Option<String>,
+    ) {
+        let _ = self.events_tx.send(NetEvent::BlobProgress(BlobProgressEvent {
+            hash: hash.clone(),
+            space_id: space_id.cloned(),
+            filename: filename.to_string(),
+            bytes_transferred,
+            total_bytes,
+            speed_bps,
+            completed_chunks,
+            total_chunks,
+            state,
+            error,
+        }));
+    }
+
+    /// Download a blob over encrypted 256 KiB BLAKE3-verified chunks with `.part` resume and progress events.
+    pub async fn download_blob_resumable(
         &self,
         space_id: &SpaceId,
         hash: &BlobHash,
+        filename: String,
+        expected_size: Option<u64>,
     ) -> anyhow::Result<bool> {
         if self.blobs.exists(hash) {
+            let total = self.blobs.blob_size(hash).unwrap_or(expected_size.unwrap_or(0));
+            let tc = chunk_count(total, DEFAULT_CHUNK_SIZE);
+            if self.db.get_blob_transfer(hash).ok().flatten().is_some() {
+                let bm = vec![0xFFu8; (tc as usize).div_ceil(8)];
+                let _ = self.db.upsert_blob_transfer(
+                    &BlobTransferRecord {
+                        blob_hash: hash.clone(),
+                        space_id: Some(space_id.clone()),
+                        filename: filename.clone(),
+                        total_bytes: total,
+                        chunk_size: DEFAULT_CHUNK_SIZE as u32,
+                        total_chunks: tc,
+                        completed_chunks: tc,
+                        state: BlobTransferState::Completed,
+                        updated_at_ms: now_ms(),
+                    },
+                    &bm,
+                );
+            }
+            self.emit_blob_progress(
+                hash,
+                Some(space_id),
+                &filename,
+                total,
+                total,
+                0,
+                tc,
+                tc,
+                BlobTransferState::Completed,
+                None,
+            );
+            let _ = self.events_tx.send(NetEvent::BlobFetched { hash: hash.clone() });
             return Ok(true);
         }
+
         let hints = self.db.list_peer_hints(space_id)?;
         let my_id = self.endpoint_id_string();
+        let mut providers: Vec<PeerHint> = Vec::new();
+        let mut meta: Option<(u64, u32, u32)> = None;
+
         for hint in hints {
             if hint.endpoint_id == my_id {
                 continue;
             }
             if let Ok(conn) = self.get_or_connect(&hint).await {
                 if let Ok((mut send, mut recv)) = conn.open_bi().await {
-                    let req = WireRequest::FetchBlob { hash: hash.clone() };
+                    let req = WireRequest::FetchBlobMeta {
+                        space_id: space_id.clone(),
+                        hash: hash.clone(),
+                    };
                     if write_frame(&mut send, &req).await.is_ok() {
                         let _ = send.finish();
-                        if let Ok(WireResponse::BlobData {
-                            data: Some(bytes), ..
-                        }) = read_frame::<_, WireResponse>(&mut recv).await
+                        if let Ok(Ok(WireResponse::BlobMeta {
+                            total_bytes: Some(sz),
+                            chunk_size,
+                            total_chunks,
+                            ..
+                        })) = tokio::time::timeout(
+                            Duration::from_secs(6),
+                            read_frame::<_, WireResponse>(&mut recv),
+                        )
+                        .await
                         {
-                            let actual = BlobHash::from_bytes(&bytes);
-                            if actual == *hash {
-                                self.blobs.put_bytes(&bytes)?;
-                                let _ = self.events_tx.send(NetEvent::BlobFetched {
-                                    hash: hash.clone(),
-                                });
-                                return Ok(true);
+                            if let Some(exp) = expected_size {
+                                if exp != sz {
+                                    continue;
+                                }
                             }
+                            if meta.is_none() {
+                                meta = Some((sz, chunk_size.max(1024), total_chunks));
+                            }
+                            providers.push(hint);
                         }
                     }
                 }
             }
         }
-        Ok(false)
+
+        let Some((total_bytes, chunk_size, total_chunks)) = meta else {
+            return Ok(false);
+        };
+        if providers.is_empty() {
+            return Ok(false);
+        }
+
+        // Prevent duplicate concurrent downloads for the same blob hash.
+        let ctrl = Arc::new(AtomicU8::new(0));
+        {
+            let mut map = self.transfer_controls.lock().unwrap();
+            if let Some(existing) = map.get(&hash.0) {
+                if existing.load(Ordering::SeqCst) == 0 {
+                    return Ok(false);
+                }
+            }
+            map.insert(hash.0.clone(), Arc::clone(&ctrl));
+        }
+
+        struct Cleanup<'a> {
+            map: &'a Arc<Mutex<HashMap<String, Arc<AtomicU8>>>>,
+            key: String,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut m) = self.map.lock() {
+                    m.remove(&self.key);
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            map: &self.transfer_controls,
+            key: hash.0.clone(),
+        };
+
+        let bitmap_len = (total_chunks as usize).div_ceil(8);
+        let (mut bitmap, mut completed_chunks) = match self.db.get_blob_transfer(hash)? {
+            Some((rec, saved_bm))
+                if self.blobs.partial_path(hash).is_file()
+                    && rec.total_bytes == total_bytes
+                    && rec.chunk_size == chunk_size
+                    && saved_bm.len() == bitmap_len =>
+            {
+                let done = (0..total_chunks)
+                    .filter(|&i| (saved_bm[(i / 8) as usize] & (1 << (i % 8))) != 0)
+                    .count() as u32;
+                (saved_bm, done)
+            }
+            _ => {
+                self.blobs.remove_partial(hash);
+                (vec![0u8; bitmap_len], 0u32)
+            }
+        };
+
+        let chunk_bytes_len = |idx: u32| -> u64 {
+            let start = (idx as u64) * (chunk_size as u64);
+            if start >= total_bytes {
+                0
+            } else {
+                (total_bytes - start).min(chunk_size as u64)
+            }
+        };
+
+        let mut bytes_transferred: u64 = (0..total_chunks)
+            .filter(|&i| (bitmap[(i / 8) as usize] & (1 << (i % 8))) != 0)
+            .map(chunk_bytes_len)
+            .sum();
+
+        let _ = self.db.upsert_blob_transfer(
+            &BlobTransferRecord {
+                blob_hash: hash.clone(),
+                space_id: Some(space_id.clone()),
+                filename: filename.clone(),
+                total_bytes,
+                chunk_size,
+                total_chunks,
+                completed_chunks,
+                state: BlobTransferState::InProgress,
+                updated_at_ms: now_ms(),
+            },
+            &bitmap,
+        );
+        self.emit_blob_progress(
+            hash,
+            Some(space_id),
+            &filename,
+            bytes_transferred,
+            total_bytes,
+            0,
+            completed_chunks,
+            total_chunks,
+            BlobTransferState::InProgress,
+            None,
+        );
+
+        let started_at = Instant::now();
+        let initial_bytes = bytes_transferred;
+        let mut last_emit = Instant::now();
+        let mut provider_idx = 0usize;
+
+        for chunk_index in 0..total_chunks {
+            let byte_i = (chunk_index / 8) as usize;
+            let bit_mask = 1u8 << (chunk_index % 8);
+            if (bitmap[byte_i] & bit_mask) != 0 {
+                continue;
+            }
+
+            let flag = ctrl.load(Ordering::SeqCst);
+            if flag == 1 {
+                let _ = self.db.upsert_blob_transfer(
+                    &BlobTransferRecord {
+                        blob_hash: hash.clone(),
+                        space_id: Some(space_id.clone()),
+                        filename: filename.clone(),
+                        total_bytes,
+                        chunk_size,
+                        total_chunks,
+                        completed_chunks,
+                        state: BlobTransferState::Paused,
+                        updated_at_ms: now_ms(),
+                    },
+                    &bitmap,
+                );
+                self.emit_blob_progress(
+                    hash,
+                    Some(space_id),
+                    &filename,
+                    bytes_transferred,
+                    total_bytes,
+                    0,
+                    completed_chunks,
+                    total_chunks,
+                    BlobTransferState::Paused,
+                    None,
+                );
+                return Ok(false);
+            }
+            if flag == 2 {
+                self.blobs.remove_partial(hash);
+                let _ = self.db.delete_blob_transfer(hash);
+                self.emit_blob_progress(
+                    hash,
+                    Some(space_id),
+                    &filename,
+                    0,
+                    total_bytes,
+                    0,
+                    0,
+                    total_chunks,
+                    BlobTransferState::Failed,
+                    Some("Cancelled".into()),
+                );
+                return Ok(false);
+            }
+
+            let mut received_chunk: Option<Vec<u8>> = None;
+            for attempt in 0..providers.len() {
+                let peer = &providers[(provider_idx + attempt) % providers.len()];
+                let Ok(conn) = self.get_or_connect(peer).await else {
+                    continue;
+                };
+                let Ok((mut send, mut recv)) = conn.open_bi().await else {
+                    continue;
+                };
+                let req = WireRequest::FetchBlobChunk {
+                    space_id: space_id.clone(),
+                    hash: hash.clone(),
+                    chunk_index,
+                    chunk_size,
+                };
+                if write_frame(&mut send, &req).await.is_err() {
+                    continue;
+                }
+                let _ = send.finish();
+                let resp = match tokio::time::timeout(
+                    Duration::from_secs(12),
+                    read_frame::<_, WireResponse>(&mut recv),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => r,
+                    _ => continue,
+                };
+                if let WireResponse::BlobChunk {
+                    chunk_blake3,
+                    envelope: Some(env),
+                    ..
+                } = resp
+                {
+                    let Ok(Some(key)) = self.db.get_space_key(space_id, env.epoch) else {
+                        continue;
+                    };
+                    let Ok(pt) = key.decrypt(&env) else {
+                        continue;
+                    };
+                    let actual_chunk_hash = *blake3::hash(&pt).as_bytes();
+                    if actual_chunk_hash != chunk_blake3 {
+                        warn!(hash = %hash.0, chunk_index, "chunk BLAKE3 mismatch — rejecting tampered chunk");
+                        continue;
+                    }
+                    provider_idx = (provider_idx + attempt) % providers.len();
+                    received_chunk = Some(pt);
+                    break;
+                }
+            }
+
+            let Some(chunk_data) = received_chunk else {
+                let _ = self.db.upsert_blob_transfer(
+                    &BlobTransferRecord {
+                        blob_hash: hash.clone(),
+                        space_id: Some(space_id.clone()),
+                        filename: filename.clone(),
+                        total_bytes,
+                        chunk_size,
+                        total_chunks,
+                        completed_chunks,
+                        state: BlobTransferState::Paused,
+                        updated_at_ms: now_ms(),
+                    },
+                    &bitmap,
+                );
+                self.emit_blob_progress(
+                    hash,
+                    Some(space_id),
+                    &filename,
+                    bytes_transferred,
+                    total_bytes,
+                    0,
+                    completed_chunks,
+                    total_chunks,
+                    BlobTransferState::Paused,
+                    Some("Peer disconnected — transfer paused and resumable".into()),
+                );
+                return Ok(false);
+            };
+
+            self.blobs
+                .write_partial_chunk(hash, chunk_index, chunk_size as usize, &chunk_data)?;
+            bitmap[byte_i] |= bit_mask;
+            completed_chunks = completed_chunks.saturating_add(1);
+            bytes_transferred = bytes_transferred.saturating_add(chunk_data.len() as u64);
+
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+            let session_bytes = bytes_transferred.saturating_sub(initial_bytes);
+            let speed_bps = (session_bytes as f64 / elapsed) as u64;
+
+            if total_chunks <= 64
+                || completed_chunks == total_chunks
+                || completed_chunks % 4 == 0
+                || last_emit.elapsed() >= Duration::from_millis(150)
+            {
+                let _ = self.db.upsert_blob_transfer(
+                    &BlobTransferRecord {
+                        blob_hash: hash.clone(),
+                        space_id: Some(space_id.clone()),
+                        filename: filename.clone(),
+                        total_bytes,
+                        chunk_size,
+                        total_chunks,
+                        completed_chunks,
+                        state: BlobTransferState::InProgress,
+                        updated_at_ms: now_ms(),
+                    },
+                    &bitmap,
+                );
+                self.emit_blob_progress(
+                    hash,
+                    Some(space_id),
+                    &filename,
+                    bytes_transferred,
+                    total_bytes,
+                    speed_bps,
+                    completed_chunks,
+                    total_chunks,
+                    BlobTransferState::InProgress,
+                    None,
+                );
+                last_emit = Instant::now();
+            }
+        }
+
+        // Verify whole-file length and BLAKE3 digest before finalizing.
+        match self.blobs.finalize_partial(hash, total_bytes) {
+            Ok(_) => {
+                let _ = self.db.upsert_blob_transfer(
+                    &BlobTransferRecord {
+                        blob_hash: hash.clone(),
+                        space_id: Some(space_id.clone()),
+                        filename: filename.clone(),
+                        total_bytes,
+                        chunk_size,
+                        total_chunks,
+                        completed_chunks: total_chunks,
+                        state: BlobTransferState::Completed,
+                        updated_at_ms: now_ms(),
+                    },
+                    &bitmap,
+                );
+                let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+                let session_bytes = bytes_transferred.saturating_sub(initial_bytes);
+                let speed_bps = (session_bytes as f64 / elapsed) as u64;
+                self.emit_blob_progress(
+                    hash,
+                    Some(space_id),
+                    &filename,
+                    total_bytes,
+                    total_bytes,
+                    speed_bps,
+                    total_chunks,
+                    total_chunks,
+                    BlobTransferState::Completed,
+                    None,
+                );
+                let _ = self.events_tx.send(NetEvent::BlobFetched { hash: hash.clone() });
+                Ok(true)
+            }
+            Err(e) => {
+                let zero_bm = vec![0u8; bitmap_len];
+                let _ = self.db.upsert_blob_transfer(
+                    &BlobTransferRecord {
+                        blob_hash: hash.clone(),
+                        space_id: Some(space_id.clone()),
+                        filename: filename.clone(),
+                        total_bytes,
+                        chunk_size,
+                        total_chunks,
+                        completed_chunks: 0,
+                        state: BlobTransferState::Failed,
+                        updated_at_ms: now_ms(),
+                    },
+                    &zero_bm,
+                );
+                self.emit_blob_progress(
+                    hash,
+                    Some(space_id),
+                    &filename,
+                    0,
+                    total_bytes,
+                    0,
+                    0,
+                    total_chunks,
+                    BlobTransferState::Failed,
+                    Some(e.to_string()),
+                );
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Fetch media blobs (avatars, banners, splashes, emojis, stickers) via encrypted resumable chunks.
+    pub async fn fetch_media_blob(
+        &self,
+        space_id: &SpaceId,
+        hash: &BlobHash,
+    ) -> anyhow::Result<bool> {
+        self.download_blob_resumable(space_id, hash, hash.0.clone(), None)
+            .await
+    }
+
+    pub async fn fetch_blob_from_space(
+        &self,
+        space_id: &SpaceId,
+        hash: &BlobHash,
+    ) -> anyhow::Result<bool> {
+        self.fetch_media_blob(space_id, hash).await
     }
 
     fn apply_encrypted_envelopes(
@@ -1189,15 +1694,15 @@ impl NetNode {
         let bi_node = self.clone();
         tokio::spawn(async move {
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                let req: WireRequest = match read_frame(&mut recv).await {
-                    Ok(r) => r,
-                    Err(_) => break,
-                };
-                let resp = bi_node.handle_bi_request(req);
-                if write_frame(&mut send, &resp).await.is_err() {
-                    break;
-                }
-                let _ = send.finish();
+                let n = bi_node.clone();
+                tokio::spawn(async move {
+                    if let Ok(req) = read_frame::<_, WireRequest>(&mut recv).await {
+                        let resp = n.handle_bi_request(req);
+                        if write_frame(&mut send, &resp).await.is_ok() {
+                            let _ = send.finish();
+                        }
+                    }
+                });
             }
         });
     }
@@ -1595,8 +2100,53 @@ impl NetNode {
                 }
             }
             WireRequest::FetchBlob { hash } => {
-                let data = self.blobs.get_bytes(&hash).ok();
+                let data = match self.blobs.blob_size(&hash) {
+                    Ok(sz) if sz <= 8 * 1024 * 1024 => self.blobs.get_bytes(&hash).ok(),
+                    _ => None,
+                };
                 WireResponse::BlobData { hash, data }
+            }
+            WireRequest::FetchBlobMeta { hash, .. } => {
+                let total_bytes = self.blobs.blob_size(&hash).ok();
+                let chunk_size = DEFAULT_CHUNK_SIZE as u32;
+                let total_chunks = total_bytes
+                    .map(|sz| chunk_count(sz, DEFAULT_CHUNK_SIZE))
+                    .unwrap_or(0);
+                WireResponse::BlobMeta {
+                    hash,
+                    total_bytes,
+                    chunk_size,
+                    total_chunks,
+                }
+            }
+            WireRequest::FetchBlobChunk {
+                space_id,
+                hash,
+                chunk_index,
+                chunk_size,
+            } => {
+                let clamped = (chunk_size as usize).clamp(1, 1024 * 1024);
+                let res = (|| -> Option<([u8; 32], EncryptedEnvelope)> {
+                    let bytes = self.blobs.read_chunk(&hash, chunk_index, clamped).ok()?;
+                    let chunk_blake3 = *blake3::hash(&bytes).as_bytes();
+                    let key = self.db.get_latest_space_key(&space_id).ok().flatten()?;
+                    let env = key.encrypt(&bytes).ok()?;
+                    Some((chunk_blake3, env))
+                })();
+                match res {
+                    Some((chunk_blake3, envelope)) => WireResponse::BlobChunk {
+                        hash,
+                        chunk_index,
+                        chunk_blake3,
+                        envelope: Some(envelope),
+                    },
+                    None => WireResponse::BlobChunk {
+                        hash,
+                        chunk_index,
+                        chunk_blake3: [0u8; 32],
+                        envelope: None,
+                    },
+                }
             }
             _ => WireResponse::Ack,
         }

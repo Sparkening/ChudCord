@@ -5,17 +5,21 @@ import {
   Copy,
   Hash,
   MessageSquare,
+  Pipette,
   Plus,
   Radio,
   Shield,
+  Smile,
+  Sticker,
   Trash2,
+  Upload,
   UserPlus,
   Users,
   Volume2,
   X,
 } from "lucide-react";
 import { Avatar } from "./Avatar";
-import { rgbHex } from "../lib/bridge";
+import { apiPickFiles, blobUrl, rgbHex } from "../lib/bridge";
 import { EASE_FLUID, SPRING_GLIDE, TRANSITION_EXIT } from "../lib/motion";
 import {
   PERMISSION_LIST,
@@ -24,6 +28,8 @@ import {
   togglePermissionFlag,
   type Channel,
   type ChannelKind,
+  type CustomEmoji,
+  type CustomSticker,
   type GuildRole,
   type Member,
   type PollOption,
@@ -120,6 +126,7 @@ export const CreateJoinServerModal: React.FC<CreateJoinServerModalProps> = ({
           <motion.div
             className="small-modal p3-modal"
             role="dialog"
+            aria-label="Create or Join Server"
             initial={{ opacity: 0, scale: 0.95, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.22, ease: EASE_FLUID } }}
             exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
@@ -251,6 +258,7 @@ export const CreateJoinServerModal: React.FC<CreateJoinServerModalProps> = ({
 interface InviteModalProps {
   open: boolean;
   space: Space | null;
+  blobRevisions?: Record<string, number>;
   canManageGuild: boolean;
   onGenerate: (spaceId: string, vanitySlug?: string | null) => Promise<string>;
   onClose: () => void;
@@ -260,6 +268,7 @@ interface InviteModalProps {
 export const InviteModal: React.FC<InviteModalProps> = ({
   open,
   space,
+  blobRevisions,
   canManageGuild,
   onGenerate,
   onClose,
@@ -305,11 +314,21 @@ export const InviteModal: React.FC<InviteModalProps> = ({
           <motion.div
             className="small-modal p3-modal"
             role="dialog"
+            aria-label="Invite People"
             initial={{ opacity: 0, scale: 0.95, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.22, ease: EASE_FLUID } }}
             exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
             onClick={(e) => e.stopPropagation()}
           >
+            {space.splash_blob && (
+              <div className="invite-splash-banner">
+                <img
+                  src={blobUrl(space.splash_blob, blobRevisions?.[space.splash_blob]) ?? undefined}
+                  alt={`${space.name} splash`}
+                  style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                />
+              </div>
+            )}
             <div className="p3-modal-header">
               <div>
                 <h2 className="p3-modal-title">Invite friends to {space.name}</h2>
@@ -450,6 +469,7 @@ export const DmConnectModal: React.FC<DmConnectModalProps> = ({
           <motion.div
             className="small-modal p3-modal"
             role="dialog"
+            aria-label="Direct Messages and Group DM"
             initial={{ opacity: 0, scale: 0.95, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.22, ease: EASE_FLUID } }}
             exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
@@ -716,6 +736,7 @@ export const ChannelEditorModal: React.FC<ChannelEditorModalProps> = ({
           <motion.div
             className="small-modal p3-modal"
             role="dialog"
+            aria-label="Channel Settings"
             initial={{ opacity: 0, scale: 0.95, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.22, ease: EASE_FLUID } }}
             exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
@@ -892,6 +913,7 @@ export const CreatePollModal: React.FC<CreatePollModalProps> = ({
           <motion.div
             className="small-modal p3-modal"
             role="dialog"
+            aria-label="Create a Poll"
             initial={{ opacity: 0, scale: 0.95, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.22, ease: EASE_FLUID } }}
             exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}
@@ -979,19 +1001,31 @@ export const CreatePollModal: React.FC<CreatePollModalProps> = ({
 };
 
 // =============================================================================
-// Server Settings Modal (Overview, Roles & Permissions, Members)
+// Server Settings Modal (Overview, Roles, Members, Emoji, Stickers)
 // =============================================================================
+export type ServerSettingsTab = "overview" | "roles" | "members" | "emojis" | "stickers";
+
 interface ServerSettingsModalProps {
   open: boolean;
-  initialTab: "overview" | "roles" | "members";
+  initialTab: ServerSettingsTab;
   space: Space | null;
   roles: GuildRole[];
   members: Member[];
+  customEmojis: CustomEmoji[];
+  customStickers: CustomSticker[];
+  blobRevisions?: Record<string, number>;
   profiles: Record<string, UserProfile>;
   localUserId: string;
   myPermissions: number;
   onClose: () => void;
-  onUpdateSpace: (name: string, description: string, vanitySlug: string | null) => Promise<void>;
+  onUpdateSpace: (
+    name: string,
+    description: string,
+    vanitySlug: string | null,
+    iconBlob?: string | null,
+    bannerBlob?: string | null,
+    splashBlob?: string | null
+  ) => Promise<void>;
   onLeaveSpace: () => Promise<void>;
   onUpsertRole: (
     roleId: string | null,
@@ -1005,6 +1039,24 @@ interface ServerSettingsModalProps {
   onDeleteRole: (roleId: string) => Promise<void>;
   onSetMemberRoles: (targetUserId: string, roleIds: string[]) => Promise<void>;
   onKickMember: (targetUserId: string) => Promise<void>;
+  onUpsertEmoji: (
+    emojiId: string | null,
+    name: string,
+    blobHash: string,
+    mime: string,
+    animated: boolean
+  ) => Promise<void>;
+  onDeleteEmoji: (emojiId: string) => Promise<void>;
+  onUpsertSticker: (
+    stickerId: string | null,
+    name: string,
+    description: string,
+    tags: string,
+    blobHash: string,
+    mime: string,
+    animated: boolean
+  ) => Promise<void>;
+  onDeleteSticker: (stickerId: string) => Promise<void>;
   onToast: (msg: string) => void;
 }
 
@@ -1014,6 +1066,9 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
   space,
   roles,
   members,
+  customEmojis,
+  customStickers,
+  blobRevisions,
   profiles,
   localUserId,
   myPermissions,
@@ -1024,12 +1079,23 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
   onDeleteRole,
   onSetMemberRoles,
   onKickMember,
+  onUpsertEmoji,
+  onDeleteEmoji,
+  onUpsertSticker,
+  onDeleteSticker,
   onToast,
 }) => {
-  const [tab, setTab] = useState<"overview" | "roles" | "members">(initialTab);
+  const [tab, setTab] = useState<ServerSettingsTab>(initialTab);
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
   const [vanity, setVanity] = useState("");
+  const [iconBlob, setIconBlob] = useState<string | null>(null);
+  const [bannerBlob, setBannerBlob] = useState<string | null>(null);
+  const [splashBlob, setSplashBlob] = useState<string | null>(null);
+
+  const [newEmojiName, setNewEmojiName] = useState("");
+  const [newStickerName, setNewStickerName] = useState("");
+  const [newStickerTags, setNewStickerTags] = useState("");
 
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
   const [roleName, setRoleName] = useState("");
@@ -1042,6 +1108,10 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
   const canManageGuild = hasPermission(myPermissions, PERMISSIONS.MANAGE_GUILD);
   const canManageRoles = hasPermission(myPermissions, PERMISSIONS.MANAGE_ROLES);
   const canKick = hasPermission(myPermissions, PERMISSIONS.KICK_MEMBERS);
+  const canManageExpr = hasPermission(myPermissions, PERMISSIONS.MANAGE_EXPRESSIONS);
+
+  const guildEmojis = customEmojis.filter((e) => space && e.space_id === space.id);
+  const guildStickers = customStickers.filter((s) => space && s.space_id === space.id);
 
   useEffect(() => {
     if (!open || !space) return;
@@ -1049,6 +1119,9 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
     setName(space.name);
     setDesc(space.description);
     setVanity(space.vanity_slug ?? "");
+    setIconBlob(space.icon_blob);
+    setBannerBlob(space.banner_blob);
+    setSplashBlob(space.splash_blob);
     const first = roles[0];
     if (first) {
       setSelectedRoleId(first.id);
@@ -1134,6 +1207,8 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
                   { id: "overview", label: "Overview", icon: <Hash size={16} /> },
                   { id: "roles", label: "Roles", icon: <Shield size={16} /> },
                   { id: "members", label: "Members", icon: <Users size={16} /> },
+                  { id: "emojis", label: "Emoji", icon: <Smile size={16} /> },
+                  { id: "stickers", label: "Stickers", icon: <Sticker size={16} /> },
                 ] as const
               ).map((item) => (
                 <button
@@ -1169,7 +1244,17 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
 
             <section className="settings-main">
               <div className="settings-topbar">
-                <span>{tab === "overview" ? "Server Overview" : tab === "roles" ? "Roles & Permissions" : "Members"}</span>
+                <span>
+                  {tab === "overview"
+                    ? "Server Overview"
+                    : tab === "roles"
+                    ? "Roles & Permissions"
+                    : tab === "members"
+                    ? "Members"
+                    : tab === "emojis"
+                    ? "Emoji"
+                    : "Stickers"}
+                </span>
                 <button className="titlebar-btn" onClick={onClose} title="Close (Esc)" aria-label="Close">
                   <X size={18} />
                 </button>
@@ -1197,11 +1282,63 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
                         <span className="section-kicker">Vanity Invite Label</span>
                         <input className="field-input" placeholder="my-guild" value={vanity} disabled={!canManageGuild} onChange={(e) => setVanity(e.target.value)} />
                       </label>
+                      <div className="p3-field">
+                        <span className="section-kicker">Server Branding (PNG / GIF / WebP / APNG)</span>
+                        <div className="p4-branding-grid">
+                          {(
+                            [
+                              { label: "Server Icon", val: iconBlob, set: setIconBlob, w: 68, h: 68, radius: 18 },
+                              { label: "Server Banner", val: bannerBlob, set: setBannerBlob, w: 140, h: 68, radius: 8 },
+                              { label: "Invite Splash", val: splashBlob, set: setSplashBlob, w: 140, h: 68, radius: 8 },
+                            ] as const
+                          ).map((b) => {
+                            const url = blobUrl(b.val, b.val ? blobRevisions?.[b.val] : undefined);
+                            return (
+                              <div key={b.label} className="p4-branding-tile">
+                                <div className="p4-branding-preview" style={{ width: b.w, height: b.h, borderRadius: b.radius }}>
+                                  {url ? (
+                                    <img src={url} alt={b.label} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                                  ) : (
+                                    <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>None</span>
+                                  )}
+                                </div>
+                                <div style={{ fontSize: 12, fontWeight: 600 }}>{b.label}</div>
+                                {canManageGuild && (
+                                  <div style={{ display: "flex", gap: 4 }}>
+                                    <button
+                                      className="btn-secondary"
+                                      style={{ fontSize: 11, padding: "4px 8px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                                      onClick={async () => {
+                                        const picked = await apiPickFiles(false, "image");
+                                        if (picked[0]) {
+                                          b.set(picked[0].hash);
+                                          onToast(`Staged ${b.label}: ${picked[0].filename}`);
+                                        }
+                                      }}
+                                    >
+                                      <Upload size={11} /> Upload
+                                    </button>
+                                    {b.val && (
+                                      <button
+                                        className="btn-secondary"
+                                        style={{ fontSize: 11, padding: "4px 6px" }}
+                                        onClick={() => b.set("")}
+                                      >
+                                        Clear
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
                       <div className="settings-card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                         <div>
                           <div style={{ fontWeight: 700, fontSize: 13.5 }}>Audio & Server Capabilities</div>
                           <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                            384 kbps Opus audio, animated icons/banners, vanity invites, and unlimited roles enabled by default.
+                            384 kbps Opus audio, animated icons/banners, invite splashes, vanity invites, and unlimited roles & expressions enabled by default.
                           </div>
                         </div>
                         <span className="live-pill" style={{ background: "var(--brand)" }}>ACTIVE</span>
@@ -1211,7 +1348,14 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
                           <button
                             className="btn-brand"
                             onClick={async () => {
-                              await onUpdateSpace(name, desc, vanity.trim() || null);
+                              await onUpdateSpace(
+                                name,
+                                desc,
+                                vanity.trim() || null,
+                                iconBlob === space.icon_blob ? undefined : iconBlob,
+                                bannerBlob === space.banner_blob ? undefined : bannerBlob,
+                                splashBlob === space.splash_blob ? undefined : splashBlob
+                              );
                               onToast("Saved server settings!");
                             }}
                           >
@@ -1276,13 +1420,17 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
                                 onClick={() => setRoleColor(sw)}
                               />
                             ))}
-                            <input
-                              type="color"
-                              disabled={!canManageRoles}
-                              value={roleColor}
-                              onChange={(e) => setRoleColor(e.target.value)}
-                              style={{ width: 30, height: 26, border: "none", background: "none", cursor: "pointer" }}
-                            />
+                            <label className="color-swatch-trigger" title="Custom role color" style={{ opacity: canManageRoles ? 1 : 0.6 }}>
+                              <span className="color-swatch-dot" style={{ background: roleColor }} />
+                              <span style={{ fontFamily: "monospace", fontSize: 11 }}>{roleColor.toUpperCase()}</span>
+                              <Pipette size={11} color="var(--text-muted)" />
+                              <input
+                                type="color"
+                                disabled={!canManageRoles}
+                                value={roleColor}
+                                onChange={(e) => setRoleColor(e.target.value)}
+                              />
+                            </label>
                           </div>
                         </div>
 
@@ -1419,6 +1567,180 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
                           </div>
                         );
                       })}
+                    </motion.div>
+                  )}
+
+                  {tab === "emojis" && (
+                    <motion.div
+                      key="srv-emojis"
+                      className="p3-form-stack"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0, transition: { duration: 0.18, ease: EASE_FLUID } }}
+                      exit={{ opacity: 0, y: -6, transition: { duration: 0.1 } }}
+                    >
+                      <div className="settings-card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>Server Emoji ({guildEmojis.length})</div>
+                          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                            Upload static or animated PNG, GIF, WebP, or APNG emojis. Usable globally across every server, DM, and custom status.
+                          </div>
+                        </div>
+                        {canManageExpr && (
+                          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                            <input
+                              className="field-input"
+                              style={{ width: 150 }}
+                              placeholder="emoji_name"
+                              value={newEmojiName}
+                              onChange={(e) => setNewEmojiName(e.target.value)}
+                            />
+                            <button
+                              className="btn-brand"
+                              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                              onClick={async () => {
+                                const picked = await apiPickFiles(false, "image");
+                                if (!picked[0]) return;
+                                const f = picked[0];
+                                const base = newEmojiName.trim() || f.filename.replace(/\.[^.]+$/, "");
+                                await onUpsertEmoji(null, base, f.hash, f.mime, f.animated);
+                                setNewEmojiName("");
+                                onToast(`Uploaded :${base.toLowerCase().replace(/[^a-z0-9_]/g, "_")}:`);
+                              }}
+                            >
+                              <Upload size={14} /> Upload Emoji
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {guildEmojis.length === 0 ? (
+                        <div style={{ color: "var(--text-muted)", fontSize: 13, padding: 12 }}>
+                          No custom emojis in this server yet.
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {guildEmojis.map((em) => {
+                            const url = blobUrl(em.blob_hash, blobRevisions?.[em.blob_hash]);
+                            return (
+                              <div key={em.id} className="p4-expr-row">
+                                <div className="p4-expr-thumb">
+                                  {url && <img src={url} alt={em.name} style={{ width: 32, height: 32, objectFit: "contain" }} />}
+                                </div>
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <input
+                                    className="field-input"
+                                    style={{ maxWidth: 200, padding: "4px 8px", fontFamily: "monospace", fontSize: 12.5 }}
+                                    defaultValue={em.name}
+                                    disabled={!canManageExpr}
+                                    onBlur={(e) => {
+                                      const next = e.target.value.trim();
+                                      if (next && next !== em.name) {
+                                        void onUpsertEmoji(em.id, next, em.blob_hash, em.mime, em.animated);
+                                      }
+                                    }}
+                                  />
+                                  <span style={{ fontSize: 11.5, color: "var(--text-muted)", marginLeft: 8 }}>
+                                    {em.animated ? "Animated" : "Static"} · {em.mime}
+                                  </span>
+                                </div>
+                                {canManageExpr && (
+                                  <button
+                                    className="btn-danger"
+                                    style={{ padding: "5px 8px" }}
+                                    onClick={() => void onDeleteEmoji(em.id)}
+                                    title="Delete Emoji"
+                                  >
+                                    <Trash2 size={14} />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </motion.div>
+                  )}
+
+                  {tab === "stickers" && (
+                    <motion.div
+                      key="srv-stickers"
+                      className="p3-form-stack"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0, transition: { duration: 0.18, ease: EASE_FLUID } }}
+                      exit={{ opacity: 0, y: -6, transition: { duration: 0.1 } }}
+                    >
+                      <div className="settings-card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>Server Stickers ({guildStickers.length})</div>
+                          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                            Upload PNG, GIF, WebP, or APNG stickers usable in every server and DM.
+                          </div>
+                        </div>
+                        {canManageExpr && (
+                          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                            <input
+                              className="field-input"
+                              style={{ width: 130 }}
+                              placeholder="Sticker name"
+                              value={newStickerName}
+                              onChange={(e) => setNewStickerName(e.target.value)}
+                            />
+                            <input
+                              className="field-input"
+                              style={{ width: 110 }}
+                              placeholder="tags"
+                              value={newStickerTags}
+                              onChange={(e) => setNewStickerTags(e.target.value)}
+                            />
+                            <button
+                              className="btn-brand"
+                              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                              onClick={async () => {
+                                const picked = await apiPickFiles(false, "image");
+                                if (!picked[0]) return;
+                                const f = picked[0];
+                                const base = newStickerName.trim() || f.filename.replace(/\.[^.]+$/, "");
+                                await onUpsertSticker(null, base, "", newStickerTags.trim(), f.hash, f.mime, f.animated);
+                                setNewStickerName("");
+                                setNewStickerTags("");
+                                onToast(`Uploaded sticker "${base}"`);
+                              }}
+                            >
+                              <Upload size={14} /> Upload Sticker
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {guildStickers.length === 0 ? (
+                        <div style={{ color: "var(--text-muted)", fontSize: 13, padding: 12 }}>
+                          No custom stickers in this server yet.
+                        </div>
+                      ) : (
+                        <div className="p4-sticker-admin-grid">
+                          {guildStickers.map((st) => {
+                            const url = blobUrl(st.blob_hash, blobRevisions?.[st.blob_hash]);
+                            return (
+                              <div key={st.id} className="settings-card p4-sticker-card">
+                                {url && <img src={url} alt={st.name} style={{ width: 72, height: 72, objectFit: "contain" }} />}
+                                <div style={{ fontWeight: 700, fontSize: 13 }}>{st.name}</div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {st.animated ? "Animated" : "Static"}{st.tags ? ` · ${st.tags}` : ""}
+                                </div>
+                                {canManageExpr && (
+                                  <button
+                                    className="btn-danger"
+                                    style={{ fontSize: 11, padding: "4px 8px", marginTop: 4 }}
+                                    onClick={() => void onDeleteSticker(st.id)}
+                                  >
+                                    <Trash2 size={12} /> Delete
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </motion.div>
                   )}
                 </AnimatePresence>

@@ -342,6 +342,11 @@ impl Database {
             Self::add_column_if_missing(&conn, "members", "space_profile_frame", "TEXT")?;
             conn.pragma_update(None, "user_version", 3)?;
         }
+
+        if version < 4 {
+            Self::add_column_if_missing(&conn, "spaces", "splash_blob", "TEXT")?;
+            conn.pragma_update(None, "user_version", 4)?;
+        }
         Ok(())
     }
 
@@ -699,12 +704,14 @@ impl Database {
             }
             EventPayload::SpaceBrandingUpdated {
                 banner_blob,
+                splash_blob,
                 vanity_slug,
             } => {
                 tx.execute(
-                    "UPDATE spaces SET banner_blob = ?1, vanity_slug = ?2 WHERE space_id = ?3",
+                    "UPDATE spaces SET banner_blob = ?1, splash_blob = ?2, vanity_slug = ?3 WHERE space_id = ?4",
                     params![
                         banner_blob.as_ref().map(|b| &b.0),
+                        splash_blob.as_ref().map(|b| &b.0),
                         vanity_slug,
                         event.space_id.0
                     ],
@@ -1159,7 +1166,7 @@ impl Database {
     pub fn list_spaces(&self) -> StorageResult<Vec<Space>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT space_id, name, description, icon_blob, banner_blob, vanity_slug,
+            "SELECT space_id, name, description, icon_blob, banner_blob, splash_blob, vanity_slug,
                     owner_id, is_dm, is_group_dm, dm_peer_id, current_epoch, created_at_ms
              FROM spaces ORDER BY is_dm ASC, created_at_ms ASC",
         )?;
@@ -1171,12 +1178,13 @@ impl Database {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, i64>(7)? != 0,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
                 r.get::<_, i64>(8)? != 0,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, i64>(10)? as u32,
-                r.get::<_, i64>(11)?,
+                r.get::<_, i64>(9)? != 0,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, i64>(11)? as u32,
+                r.get::<_, i64>(12)?,
             ))
         })?;
 
@@ -1188,6 +1196,7 @@ impl Database {
                 description,
                 icon_blob,
                 banner_blob,
+                splash_blob,
                 vanity_slug,
                 owner_hex,
                 is_dm,
@@ -1204,6 +1213,7 @@ impl Database {
                     description,
                     icon_blob: icon_blob.map(BlobHash),
                     banner_blob: banner_blob.map(BlobHash),
+                    splash_blob: splash_blob.map(BlobHash),
                     vanity_slug,
                     owner_id,
                     is_dm,
@@ -1221,7 +1231,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT space_id, name, description, icon_blob, banner_blob, vanity_slug,
+                "SELECT space_id, name, description, icon_blob, banner_blob, splash_blob, vanity_slug,
                         owner_id, is_dm, is_group_dm, dm_peer_id, current_epoch, created_at_ms
                  FROM spaces WHERE space_id = ?1",
                 params![space_id.0],
@@ -1233,12 +1243,13 @@ impl Database {
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, Option<String>>(4)?,
                         r.get::<_, Option<String>>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, i64>(7)? != 0,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
                         r.get::<_, i64>(8)? != 0,
-                        r.get::<_, Option<String>>(9)?,
-                        r.get::<_, i64>(10)? as u32,
-                        r.get::<_, i64>(11)?,
+                        r.get::<_, i64>(9)? != 0,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, i64>(11)? as u32,
+                        r.get::<_, i64>(12)?,
                     ))
                 },
             )
@@ -1250,6 +1261,7 @@ impl Database {
                 description,
                 icon_blob,
                 banner_blob,
+                splash_blob,
                 vanity_slug,
                 owner_hex,
                 is_dm,
@@ -1266,6 +1278,7 @@ impl Database {
                     description,
                     icon_blob: icon_blob.map(BlobHash),
                     banner_blob: banner_blob.map(BlobHash),
+                    splash_blob: splash_blob.map(BlobHash),
                     vanity_slug,
                     owner_id,
                     is_dm,
@@ -2385,6 +2398,15 @@ impl Database {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
+    pub fn delete_blob_transfer(&self, hash: &BlobHash) -> StorageResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM blob_transfers WHERE blob_hash = ?1",
+            params![hash.0],
+        )?;
+        Ok(())
+    }
+
     pub fn last_hlc(&self, space_id: &SpaceId) -> StorageResult<Option<Hlc>> {
         let conn = self.conn.lock().unwrap();
         let row: Option<(i64, i64)> = conn
@@ -2670,7 +2692,7 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 3);
+            assert_eq!(ver, 4);
         }
 
         let spaces = db.list_spaces().unwrap();

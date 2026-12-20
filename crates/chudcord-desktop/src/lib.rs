@@ -1,7 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
+use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine};
 use chrono::Utc;
 use chudcord_core::{
     config::AppConfig,
@@ -9,15 +11,19 @@ use chudcord_core::{
     events::{EventPayload, Hlc, SyncEvent},
     identity::{LocalIdentity, UserId},
     model::{
-        permissions, BlobHash, BlobTransferRecord, Channel, ChannelId, ChannelKind, ChatMessage,
-        CustomEmoji, CustomSticker, FriendTicket, GuildRole, InviteTicket, Member, MessageId,
-        PeerHint, Poll, PollId, PollOption, PresenceStatus, Role, RoleId, ServerFolder,
-        SoundboardClip, Space, SpaceId, SpaceMemberProfile, UserProfile, MAX_MESSAGE_CHARS,
+        permissions, AttachmentRef, BlobHash, BlobTransferRecord, Channel, ChannelId, ChannelKind,
+        ChatMessage, CustomEmoji, CustomSticker, EmojiId, FriendTicket, GuildRole, InviteTicket,
+        Member, MessageId, PeerHint, Poll, PollId, PollOption, PresenceStatus, Role, RoleId,
+        ServerFolder, SoundboardClip, Space, SpaceId, SpaceMemberProfile, StickerId, UserProfile,
+        MAX_MESSAGE_CHARS,
     },
 };
 use chudcord_media::{AudioDeviceInfo, VoiceEngine};
 use chudcord_net::{NetEvent, NetNode};
-use chudcord_storage::{AppPaths, BlobStore, ConfigStore, Database, IdentityStore};
+use chudcord_storage::{
+    blobs::{is_animated_image, sniff_mime},
+    AppPaths, BlobStore, ConfigStore, Database, IdentityStore,
+};
 use iroh::RelayMode;
 use serde::{Deserialize, Serialize};
 use tauri::{http::Response, Emitter, Manager, State};
@@ -70,6 +76,22 @@ pub struct SpaceSyncedPayload {
     pub spaces: Vec<Space>,
     pub profiles: BTreeMap<String, UserProfile>,
     pub snapshot: SpaceSnapshot,
+    pub custom_emojis: Vec<CustomEmoji>,
+    pub custom_stickers: Vec<CustomSticker>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagedAttachment {
+    pub hash: String,
+    pub filename: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub animated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BlobFetchedPayload {
+    pub hash: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -445,6 +467,7 @@ impl AppBackend {
                 &space_id,
                 EventPayload::SpaceBrandingUpdated {
                     banner_blob: None,
+                    splash_blob: None,
                     vanity_slug: slug,
                 },
             )?;
@@ -488,6 +511,7 @@ impl AppBackend {
             .ok_or_else(|| anyhow::anyhow!("created space missing from sqlite"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_space(
         &self,
         space_id: &str,
@@ -496,6 +520,7 @@ impl AppBackend {
         vanity_slug: Option<String>,
         icon_blob: Option<String>,
         banner_blob: Option<String>,
+        splash_blob: Option<String>,
     ) -> Result<Space> {
         let sp = SpaceId(space_id.to_string());
         self.require_permission(&sp, permissions::MANAGE_GUILD, "Manage Server")?;
@@ -503,12 +528,27 @@ impl AppBackend {
             .db
             .get_space(&sp)?
             .ok_or_else(|| anyhow::anyhow!("space not found"))?;
+        let next_icon = match icon_blob {
+            Some(s) if s.is_empty() => None,
+            Some(s) => Some(BlobHash(s)),
+            None => current.icon_blob,
+        };
+        let next_banner = match banner_blob {
+            Some(s) if s.is_empty() => None,
+            Some(s) => Some(BlobHash(s)),
+            None => current.banner_blob,
+        };
+        let next_splash = match splash_blob {
+            Some(s) if s.is_empty() => None,
+            Some(s) => Some(BlobHash(s)),
+            None => current.splash_blob,
+        };
         self.apply_and_broadcast(
             &sp,
             EventPayload::SpaceUpdated {
                 name: name.trim().to_string(),
                 description: description.trim().to_string(),
-                icon_blob: icon_blob.map(BlobHash).or(current.icon_blob),
+                icon_blob: next_icon,
             },
         )
         .await?;
@@ -518,7 +558,8 @@ impl AppBackend {
         self.apply_and_broadcast(
             &sp,
             EventPayload::SpaceBrandingUpdated {
-                banner_blob: banner_blob.map(BlobHash).or(current.banner_blob),
+                banner_blob: next_banner,
+                splash_blob: next_splash,
                 vanity_slug: clean_slug,
             },
         )
@@ -566,6 +607,7 @@ impl AppBackend {
                     &sp,
                     EventPayload::SpaceBrandingUpdated {
                         banner_blob: space.banner_blob.clone(),
+                        splash_blob: space.splash_blob.clone(),
                         vanity_slug: next_slug.clone(),
                     },
                 )
@@ -633,6 +675,8 @@ impl AppBackend {
         let profile = self.local_profile.lock().unwrap().clone();
         self.apply_and_broadcast(&ticket.space_id, EventPayload::ProfileUpdated { profile })
             .await?;
+
+        self.auto_fetch_space_media(&ticket.space_id).await;
 
         self.db
             .get_space(&ticket.space_id)?
@@ -907,9 +951,11 @@ impl AppBackend {
         channel_id: &str,
         content: String,
         reply_to: Option<String>,
+        attachments: Option<Vec<AttachmentRef>>,
     ) -> Result<ChatMessage> {
         let trimmed = content.trim();
-        if trimmed.is_empty() {
+        let atts = attachments.unwrap_or_default();
+        if trimmed.is_empty() && atts.is_empty() {
             anyhow::bail!("message cannot be empty");
         }
         if trimmed.chars().count() > MAX_MESSAGE_CHARS {
@@ -928,7 +974,7 @@ impl AppBackend {
                     channel_id: ch.clone(),
                     content: trimmed.to_string(),
                     reply_to: reply.clone(),
-                    attachments: Vec::new(),
+                    attachments: atts.clone(),
                 },
             )
             .await?;
@@ -939,7 +985,7 @@ impl AppBackend {
             author_id: self.identity.user_id(),
             content: trimmed.to_string(),
             reply_to: reply,
-            attachments: Vec::new(),
+            attachments: atts,
             reactions: BTreeMap::new(),
             super_reactions: BTreeMap::new(),
             pinned: false,
@@ -1489,34 +1535,308 @@ impl AppBackend {
         Ok(config)
     }
 
-    /// Resolve a `chudblob://localhost/<blake3_hex>` asset request with MIME sniffing.
-    pub fn resolve_blob_response(&self, hash_hex: &str) -> Result<(Vec<u8>, &'static str), String> {
-        let cleaned = hash_hex.trim_matches('/');
+    // -------------------------------------------------------------------------
+    // Global Custom Emojis, Stickers & Streaming Blob Ingestion
+    // -------------------------------------------------------------------------
+
+    pub fn ingest_file_path(&self, path: &Path) -> Result<StagedAttachment> {
+        let (hash, size_bytes) = self.blobs.put_file_streaming(path)?;
+        let header = self
+            .blobs
+            .read_header_bytes(&hash, 4096)
+            .unwrap_or_default();
+        let mime = sniff_mime(&header).to_string();
+        let animated = is_animated_image(&header);
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("attachment")
+            .to_string();
+        Ok(StagedAttachment {
+            hash: hash.0,
+            filename,
+            mime,
+            size_bytes,
+            animated,
+        })
+    }
+
+    pub fn save_remix_image_bytes(
+        &self,
+        base64_data: &str,
+        filename: &str,
+    ) -> Result<StagedAttachment> {
+        let payload = base64_data
+            .split_once(",")
+            .map(|(_, b)| b)
+            .unwrap_or(base64_data)
+            .trim();
+        let bytes = BASE64_STD.decode(payload)?;
+        let hash = self.blobs.put_bytes(&bytes)?;
+        let mime = sniff_mime(&bytes).to_string();
+        let animated = is_animated_image(&bytes);
+        let clean_name = if filename.trim().is_empty() {
+            "remix.png".to_string()
+        } else {
+            filename.trim().to_string()
+        };
+        Ok(StagedAttachment {
+            hash: hash.0,
+            filename: clean_name,
+            mime,
+            size_bytes: bytes.len() as u64,
+            animated,
+        })
+    }
+
+    pub async fn upsert_custom_emoji(
+        &self,
+        space_id: &str,
+        emoji_id: Option<String>,
+        name: String,
+        blob_hash: String,
+        mime: String,
+        animated: bool,
+    ) -> Result<CustomEmoji> {
+        let sp = SpaceId(space_id.to_string());
+        self.require_permission(&sp, permissions::MANAGE_EXPRESSIONS, "Manage Expressions")?;
+        let clean: String = name
+            .trim()
+            .trim_matches(':')
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if clean.is_empty() {
+            anyhow::bail!("emoji name cannot be empty");
+        }
+        let emoji = CustomEmoji {
+            id: emoji_id
+                .filter(|s| !s.is_empty())
+                .map(EmojiId)
+                .unwrap_or_else(EmojiId::new),
+            space_id: sp.clone(),
+            name: clean,
+            blob_hash: BlobHash(blob_hash),
+            mime,
+            animated,
+            created_by: self.identity.user_id(),
+            created_at_ms: Utc::now().timestamp_millis(),
+        };
+        self.apply_and_broadcast(
+            &sp,
+            EventPayload::CustomEmojiUpserted {
+                emoji: emoji.clone(),
+            },
+        )
+        .await?;
+        Ok(emoji)
+    }
+
+    pub async fn delete_custom_emoji(&self, space_id: &str, emoji_id: &str) -> Result<()> {
+        let sp = SpaceId(space_id.to_string());
+        self.require_permission(&sp, permissions::MANAGE_EXPRESSIONS, "Manage Expressions")?;
+        self.apply_and_broadcast(
+            &sp,
+            EventPayload::CustomEmojiDeleted {
+                emoji_id: EmojiId(emoji_id.to_string()),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_custom_sticker(
+        &self,
+        space_id: &str,
+        sticker_id: Option<String>,
+        name: String,
+        description: String,
+        tags: String,
+        blob_hash: String,
+        mime: String,
+        animated: bool,
+    ) -> Result<CustomSticker> {
+        let sp = SpaceId(space_id.to_string());
+        self.require_permission(&sp, permissions::MANAGE_EXPRESSIONS, "Manage Expressions")?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("sticker name cannot be empty");
+        }
+        let sticker = CustomSticker {
+            id: sticker_id
+                .filter(|s| !s.is_empty())
+                .map(StickerId)
+                .unwrap_or_else(StickerId::new),
+            space_id: sp.clone(),
+            name: trimmed.to_string(),
+            description: description.trim().to_string(),
+            tags: tags.trim().to_string(),
+            blob_hash: BlobHash(blob_hash),
+            mime,
+            animated,
+            created_by: self.identity.user_id(),
+            created_at_ms: Utc::now().timestamp_millis(),
+        };
+        self.apply_and_broadcast(
+            &sp,
+            EventPayload::CustomStickerUpserted {
+                sticker: sticker.clone(),
+            },
+        )
+        .await?;
+        Ok(sticker)
+    }
+
+    pub async fn delete_custom_sticker(&self, space_id: &str, sticker_id: &str) -> Result<()> {
+        let sp = SpaceId(space_id.to_string());
+        self.require_permission(&sp, permissions::MANAGE_EXPRESSIONS, "Manage Expressions")?;
+        self.apply_and_broadcast(
+            &sp,
+            EventPayload::CustomStickerDeleted {
+                sticker_id: StickerId(sticker_id.to_string()),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Automatically pull missing branding, avatar, banner, emoji, sticker, and small image blobs from space peers.
+    pub async fn auto_fetch_space_media(&self, space_id: &SpaceId) {
+        let Some(net) = self.net_node() else {
+            return;
+        };
+        let mut missing: Vec<BlobHash> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut push_missing = |h: &Option<BlobHash>| {
+            if let Some(bh) = h {
+                if !bh.0.is_empty() && !self.blobs.exists(bh) && seen.insert(bh.0.clone()) {
+                    missing.push(bh.clone());
+                }
+            }
+        };
+
+        if let Ok(Some(space)) = self.db.get_space(space_id) {
+            push_missing(&space.icon_blob);
+            push_missing(&space.banner_blob);
+            push_missing(&space.splash_blob);
+        }
+        let profiles = self.db.list_profiles().unwrap_or_default();
+        if let Ok(members) = self.db.list_members(space_id) {
+            for m in members {
+                push_missing(&m.space_avatar_blob);
+                push_missing(&m.space_banner_blob);
+                if let Some(p) = profiles.get(&m.user_id) {
+                    push_missing(&p.avatar_blob);
+                    push_missing(&p.banner_blob);
+                }
+            }
+        }
+        if let Ok(emojis) = self.db.list_custom_emojis(Some(space_id)) {
+            for e in emojis {
+                let opt = Some(e.blob_hash);
+                push_missing(&opt);
+            }
+        }
+        if let Ok(stickers) = self.db.list_custom_stickers(Some(space_id)) {
+            for s in stickers {
+                let opt = Some(s.blob_hash);
+                push_missing(&opt);
+            }
+        }
+        if let Ok(channels) = self.db.list_channels(space_id) {
+            for ch in channels {
+                if matches!(ch.kind, ChannelKind::Text | ChannelKind::Thread | ChannelKind::Forum) {
+                    if let Ok(msgs) = self.db.list_messages(&ch.id, 100) {
+                        for msg in msgs {
+                            for att in msg.attachments {
+                                if att.is_image() && att.size_bytes <= 16 * 1024 * 1024 {
+                                    let opt = Some(att.hash);
+                                    push_missing(&opt);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for hash in missing {
+            let _ = net.fetch_media_blob(space_id, &hash).await;
+        }
+    }
+
+    /// Resolve a `chudblob://localhost/<blake3_hex>` request with HTTP Range streaming and MIME sniffing.
+    pub fn resolve_blob_http(
+        &self,
+        raw_path: &str,
+        range_header: Option<&str>,
+    ) -> Result<(u16, Vec<u8>, &'static str, Option<String>, u64), String> {
+        let without_query = raw_path.split('?').next().unwrap_or(raw_path);
+        let cleaned = without_query.trim_matches('/');
         if cleaned.is_empty() {
             return Err("empty blob hash".into());
         }
-        let bytes = self
+        let hash = BlobHash(cleaned.to_string());
+        let total_len = self.blobs.blob_size(&hash).map_err(|e| e.to_string())?;
+        let header = self
             .blobs
-            .get_bytes(&BlobHash(cleaned.to_string()))
-            .map_err(|e| e.to_string())?;
-        let mime = sniff_mime(&bytes);
-        Ok((bytes, mime))
-    }
-}
+            .read_header_bytes(&hash, 4096)
+            .unwrap_or_default();
+        let mime = sniff_mime(&header);
 
-fn sniff_mime(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
-    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        "image/png"
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg"
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else if bytes.starts_with(b"OggS") {
-        "audio/ogg"
-    } else {
-        "application/octet-stream"
+        if let Some(raw_range) = range_header {
+            if let Some(spec) = raw_range.trim().strip_prefix("bytes=") {
+                if total_len == 0 {
+                    return Ok((200, Vec::new(), mime, None, 0));
+                }
+                let first = spec.split(',').next().unwrap_or("").trim();
+                let (s_part, e_part) = first.split_once('-').unwrap_or((first, ""));
+                let start = s_part.parse::<u64>().unwrap_or(0).min(total_len - 1);
+                let parsed_end = if e_part.is_empty() {
+                    total_len - 1
+                } else {
+                    e_part.parse::<u64>().unwrap_or(total_len - 1)
+                };
+                let max_slice = 4 * 1024 * 1024u64;
+                let end = parsed_end.min(total_len - 1).min(start + max_slice - 1);
+                let len = (end - start + 1) as usize;
+                let bytes = self
+                    .blobs
+                    .read_byte_range(&hash, start, len)
+                    .map_err(|e| e.to_string())?;
+                let content_range = format!("bytes {start}-{end}/{total_len}");
+                return Ok((206, bytes, mime, Some(content_range), total_len));
+            }
+        }
+
+        let max_full = 64 * 1024 * 1024u64;
+        if total_len <= max_full {
+            let bytes = self.blobs.get_bytes(&hash).map_err(|e| e.to_string())?;
+            Ok((200, bytes, mime, None, total_len))
+        } else {
+            let slice_len = 4 * 1024 * 1024usize;
+            let bytes = self
+                .blobs
+                .read_byte_range(&hash, 0, slice_len)
+                .map_err(|e| e.to_string())?;
+            let end = (bytes.len() as u64).saturating_sub(1);
+            let content_range = format!("bytes 0-{end}/{total_len}");
+            Ok((206, bytes, mime, Some(content_range), total_len))
+        }
+    }
+
+    /// Resolve a `chudblob://localhost/<blake3_hex>` asset request with MIME sniffing.
+    pub fn resolve_blob_response(&self, hash_hex: &str) -> Result<(Vec<u8>, &'static str), String> {
+        let (_, bytes, mime, _, _) = self.resolve_blob_http(hash_hex, None)?;
+        Ok((bytes, mime))
     }
 }
 
@@ -1560,9 +1880,10 @@ async fn send_message_local(
     channel_id: String,
     content: String,
     reply_to: Option<String>,
+    attachments: Option<Vec<AttachmentRef>>,
 ) -> Result<ChatMessage, String> {
     state
-        .send_message(&space_id, &channel_id, content, reply_to)
+        .send_message(&space_id, &channel_id, content, reply_to, attachments)
         .await
         .map_err(map_err)
 }
@@ -1678,6 +1999,7 @@ async fn create_space_local(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn update_space(
     state: State<'_, Arc<AppBackend>>,
     space_id: String,
@@ -1686,9 +2008,18 @@ async fn update_space(
     vanity_slug: Option<String>,
     icon_blob: Option<String>,
     banner_blob: Option<String>,
+    splash_blob: Option<String>,
 ) -> Result<Space, String> {
     state
-        .update_space(&space_id, name, description, vanity_slug, icon_blob, banner_blob)
+        .update_space(
+            &space_id,
+            name,
+            description,
+            vanity_slug,
+            icon_blob,
+            banner_blob,
+            splash_blob,
+        )
         .await
         .map_err(map_err)
 }
@@ -1931,6 +2262,274 @@ fn list_audio_devices() -> AudioDevicesList {
     }
 }
 
+#[tauri::command]
+async fn pick_files_for_upload(
+    state: State<'_, Arc<AppBackend>>,
+    multiple: bool,
+    filter_kind: Option<String>,
+) -> Result<Vec<StagedAttachment>, String> {
+    let mut dialog = rfd::AsyncFileDialog::new();
+    if filter_kind.as_deref() == Some("image") {
+        dialog = dialog.add_filter("Images", &["png", "gif", "webp", "apng", "jpg", "jpeg"]);
+    }
+    let paths: Vec<PathBuf> = if multiple {
+        dialog
+            .pick_files()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.path().to_path_buf())
+            .collect()
+    } else {
+        dialog
+            .pick_file()
+            .await
+            .into_iter()
+            .map(|h| h.path().to_path_buf())
+            .collect()
+    };
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let backend = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            out.push(backend.ingest_file_path(&p).map_err(map_err)?);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn ingest_file_paths(
+    state: State<'_, Arc<AppBackend>>,
+    paths: Vec<String>,
+) -> Result<Vec<StagedAttachment>, String> {
+    let backend = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let p = PathBuf::from(&raw);
+            if p.is_file() {
+                out.push(backend.ingest_file_path(&p).map_err(map_err)?);
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn save_remix_image(
+    state: State<'_, Arc<AppBackend>>,
+    base64_data: String,
+    filename: String,
+) -> Result<StagedAttachment, String> {
+    let backend = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || backend.save_remix_image_bytes(&base64_data, &filename).map_err(map_err))
+        .await
+        .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn save_blob_as(
+    state: State<'_, Arc<AppBackend>>,
+    hash: String,
+    suggested_filename: String,
+) -> Result<Option<String>, String> {
+    let dest = rfd::AsyncFileDialog::new()
+        .set_file_name(&suggested_filename)
+        .save_file()
+        .await
+        .map(|h| h.path().to_path_buf());
+    let Some(dest_path) = dest else {
+        return Ok(None);
+    };
+    let backend = Arc::clone(state.inner());
+    let dest_clone = dest_path.clone();
+    tokio::task::spawn_blocking(move || {
+        backend
+            .blobs
+            .export_blob_streaming(&BlobHash(hash), &dest_clone)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
+    Ok(Some(dest_path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+async fn open_blob_in_system(
+    state: State<'_, Arc<AppBackend>>,
+    hash: String,
+    filename: String,
+) -> Result<(), String> {
+    let safe_name: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let short = &hash[..hash.len().min(8)];
+    let target = std::env::temp_dir()
+        .join("chudcord-open")
+        .join(format!("{short}-{safe_name}"));
+    let backend = Arc::clone(state.inner());
+    let target_clone = target.clone();
+    tokio::task::spawn_blocking(move || {
+        backend
+            .blobs
+            .export_blob_streaming(&BlobHash(hash), &target_clone)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(&target)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&target).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn check_blobs_local(
+    state: State<'_, Arc<AppBackend>>,
+    hashes: Vec<String>,
+) -> BTreeMap<String, bool> {
+    let mut map = BTreeMap::new();
+    for h in hashes {
+        let exists = state.blobs.exists(&BlobHash(h.clone()));
+        map.insert(h, exists);
+    }
+    map
+}
+
+#[tauri::command]
+async fn start_blob_download(
+    state: State<'_, Arc<AppBackend>>,
+    space_id: String,
+    hash: String,
+    filename: String,
+    expected_size: Option<u64>,
+) -> Result<(), String> {
+    let Some(net) = state.net_node() else {
+        return Err("P2P node is offline".into());
+    };
+    let sp = SpaceId(space_id);
+    let bh = BlobHash(hash);
+    tokio::spawn(async move {
+        let _ = net
+            .download_blob_resumable(&sp, &bh, filename, expected_size)
+            .await;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn pause_blob_download(state: State<'_, Arc<AppBackend>>, hash: String) {
+    if let Some(net) = state.net_node() {
+        net.pause_blob_transfer(&BlobHash(hash));
+    }
+}
+
+#[tauri::command]
+fn cancel_blob_download(state: State<'_, Arc<AppBackend>>, hash: String) {
+    if let Some(net) = state.net_node() {
+        net.cancel_blob_transfer(&BlobHash(hash));
+    } else {
+        let bh = BlobHash(hash);
+        state.blobs.remove_partial(&bh);
+        let _ = state.db.delete_blob_transfer(&bh);
+    }
+}
+
+#[tauri::command]
+async fn upsert_custom_emoji(
+    state: State<'_, Arc<AppBackend>>,
+    space_id: String,
+    emoji_id: Option<String>,
+    name: String,
+    blob_hash: String,
+    mime: String,
+    animated: bool,
+) -> Result<CustomEmoji, String> {
+    state
+        .upsert_custom_emoji(&space_id, emoji_id, name, blob_hash, mime, animated)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_custom_emoji(
+    state: State<'_, Arc<AppBackend>>,
+    space_id: String,
+    emoji_id: String,
+) -> Result<(), String> {
+    state
+        .delete_custom_emoji(&space_id, &emoji_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn upsert_custom_sticker(
+    state: State<'_, Arc<AppBackend>>,
+    space_id: String,
+    sticker_id: Option<String>,
+    name: String,
+    description: String,
+    tags: String,
+    blob_hash: String,
+    mime: String,
+    animated: bool,
+) -> Result<CustomSticker, String> {
+    state
+        .upsert_custom_sticker(
+            &space_id,
+            sticker_id,
+            name,
+            description,
+            tags,
+            blob_hash,
+            mime,
+            animated,
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_custom_sticker(
+    state: State<'_, Arc<AppBackend>>,
+    space_id: String,
+    sticker_id: String,
+) -> Result<(), String> {
+    state
+        .delete_custom_sticker(&space_id, &sticker_id)
+        .await
+        .map_err(map_err)
+}
+
 pub fn run() {
     let _ = tracing_subscriber::fmt::try_init();
     let paths = AppPaths::default_system().expect("failed to resolve ChudCord data directory");
@@ -1941,6 +2540,32 @@ pub fn run() {
         .manage(backend)
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            if let Some(win) = app.get_webview_window("main") {
+                let dnd_handle = app_handle.clone();
+                win.on_window_event(move |ev| {
+                    if let tauri::WindowEvent::DragDrop(dd) = ev {
+                        match dd {
+                            tauri::DragDropEvent::Enter { .. } => {
+                                let _ = dnd_handle.emit("chudcord://files-drag-hover", true);
+                            }
+                            tauri::DragDropEvent::Leave => {
+                                let _ = dnd_handle.emit("chudcord://files-drag-hover", false);
+                            }
+                            tauri::DragDropEvent::Drop { paths, .. } => {
+                                let _ = dnd_handle.emit("chudcord://files-drag-hover", false);
+                                let str_paths: Vec<String> = paths
+                                    .iter()
+                                    .filter_map(|p| p.to_str().map(String::from))
+                                    .collect();
+                                if !str_paths.is_empty() {
+                                    let _ = dnd_handle.emit("chudcord://files-dropped", str_paths);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
             let backend_ref = Arc::clone(&setup_backend);
             tauri::async_runtime::spawn(async move {
                 let net = match backend_ref.start_net(RelayMode::Default).await {
@@ -1981,17 +2606,27 @@ pub fn run() {
                                 backend_ref.profiles_hex_map(),
                                 backend_ref.space_snapshot(&space_id),
                             ) {
+                                let custom_emojis =
+                                    backend_ref.db.list_custom_emojis(None).unwrap_or_default();
+                                let custom_stickers =
+                                    backend_ref.db.list_custom_stickers(None).unwrap_or_default();
                                 let _ = app_handle.emit(
                                     "chudcord://space-synced",
                                     SpaceSyncedPayload {
-                                        space_id: space_id.0,
+                                        space_id: space_id.0.clone(),
                                         new_events,
                                         spaces,
                                         profiles,
                                         snapshot,
+                                        custom_emojis,
+                                        custom_stickers,
                                     },
                                 );
                             }
+                            let bf = Arc::clone(&backend_ref);
+                            tokio::spawn(async move {
+                                bf.auto_fetch_space_media(&space_id).await;
+                            });
                         }
                         Ok(NetEvent::DmHandshakeReceived { dm_space_id, .. }) => {
                             if let (Ok(spaces), Ok(profiles), Ok(snapshot)) = (
@@ -1999,17 +2634,27 @@ pub fn run() {
                                 backend_ref.profiles_hex_map(),
                                 backend_ref.space_snapshot(&dm_space_id),
                             ) {
+                                let custom_emojis =
+                                    backend_ref.db.list_custom_emojis(None).unwrap_or_default();
+                                let custom_stickers =
+                                    backend_ref.db.list_custom_stickers(None).unwrap_or_default();
                                 let _ = app_handle.emit(
                                     "chudcord://dm-received",
                                     SpaceSyncedPayload {
-                                        space_id: dm_space_id.0,
+                                        space_id: dm_space_id.0.clone(),
                                         new_events: 1,
                                         spaces,
                                         profiles,
                                         snapshot,
+                                        custom_emojis,
+                                        custom_stickers,
                                     },
                                 );
                             }
+                            let bf = Arc::clone(&backend_ref);
+                            tokio::spawn(async move {
+                                bf.auto_fetch_space_media(&dm_space_id).await;
+                            });
                         }
                         Ok(NetEvent::GroupDmInvited { space_id, .. }) => {
                             if let (Ok(spaces), Ok(profiles), Ok(snapshot)) = (
@@ -2017,17 +2662,36 @@ pub fn run() {
                                 backend_ref.profiles_hex_map(),
                                 backend_ref.space_snapshot(&space_id),
                             ) {
+                                let custom_emojis =
+                                    backend_ref.db.list_custom_emojis(None).unwrap_or_default();
+                                let custom_stickers =
+                                    backend_ref.db.list_custom_stickers(None).unwrap_or_default();
                                 let _ = app_handle.emit(
                                     "chudcord://dm-received",
                                     SpaceSyncedPayload {
-                                        space_id: space_id.0,
+                                        space_id: space_id.0.clone(),
                                         new_events: 1,
                                         spaces,
                                         profiles,
                                         snapshot,
+                                        custom_emojis,
+                                        custom_stickers,
                                     },
                                 );
                             }
+                            let bf = Arc::clone(&backend_ref);
+                            tokio::spawn(async move {
+                                bf.auto_fetch_space_media(&space_id).await;
+                            });
+                        }
+                        Ok(NetEvent::BlobFetched { hash }) => {
+                            let _ = app_handle.emit(
+                                "chudcord://blob-fetched",
+                                BlobFetchedPayload { hash: hash.0 },
+                            );
+                        }
+                        Ok(NetEvent::BlobProgress(ev)) => {
+                            let _ = app_handle.emit("chudcord://blob-progress", ev);
                         }
                         Ok(NetEvent::TypingReceived {
                             space_id,
@@ -2075,13 +2739,24 @@ pub fn run() {
         .register_uri_scheme_protocol("chudblob", |ctx, request| {
             let state = ctx.app_handle().state::<Arc<AppBackend>>();
             let path = request.uri().path();
-            match state.resolve_blob_response(path) {
-                Ok((bytes, mime)) => Response::builder()
-                    .status(200)
-                    .header("Content-Type", mime)
-                    .header("Cache-Control", "public, max-age=31536000, immutable")
-                    .body(bytes)
-                    .unwrap_or_else(|_| Response::builder().status(500).body(Vec::new()).unwrap()),
+            let range_hdr = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok());
+            match state.resolve_blob_http(path, range_hdr) {
+                Ok((status, bytes, mime, content_range, _total)) => {
+                    let mut builder = Response::builder()
+                        .status(status)
+                        .header("Content-Type", mime)
+                        .header("Accept-Ranges", "bytes")
+                        .header("Cache-Control", "public, max-age=31536000, immutable");
+                    if let Some(cr) = content_range {
+                        builder = builder.header("Content-Range", cr);
+                    }
+                    builder
+                        .body(bytes)
+                        .unwrap_or_else(|_| Response::builder().status(500).body(Vec::new()).unwrap())
+                }
                 Err(_) => Response::builder()
                     .status(404)
                     .header("Content-Type", "text/plain")
@@ -2123,6 +2798,19 @@ pub fn run() {
             update_config_local,
             sync_now,
             list_audio_devices,
+            pick_files_for_upload,
+            ingest_file_paths,
+            save_remix_image,
+            save_blob_as,
+            open_blob_in_system,
+            check_blobs_local,
+            start_blob_download,
+            pause_blob_download,
+            cancel_blob_download,
+            upsert_custom_emoji,
+            delete_custom_emoji,
+            upsert_custom_sticker,
+            delete_custom_sticker,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ChudCord desktop application");
@@ -2164,7 +2852,7 @@ mod tests {
             .expect("text channel");
         let long_body = "a".repeat(4_200);
         let sent = backend
-            .send_message(&new_space.id.0, &text_ch.id.0, long_body.clone(), None)
+            .send_message(&new_space.id.0, &text_ch.id.0, long_body.clone(), None, None)
             .await
             .expect("send long msg");
         backend
@@ -2350,7 +3038,7 @@ mod tests {
             .expect("general channel");
         let long_msg = format!("**Hello P2P!** {}", "x".repeat(4_500));
         let msg_a = backend_a
-            .send_message(&guild.id.0, &general.id.0, long_msg.clone(), None)
+            .send_message(&guild.id.0, &general.id.0, long_msg.clone(), None, None)
             .await
             .expect("long msg");
         wait_until("node B receives 4500-char msg", Duration::from_secs(5), || {
@@ -2364,7 +3052,7 @@ mod tests {
             .await
             .expect("node b pin");
         let reply_b = backend_b
-            .send_message(&guild.id.0, &general.id.0, "Original reply".into(), Some(msg_a.id.0.clone()))
+            .send_message(&guild.id.0, &general.id.0, "Original reply".into(), Some(msg_a.id.0.clone()), None)
             .await
             .expect("reply b");
         backend_b
@@ -2449,7 +3137,7 @@ mod tests {
             .find(|c| c.kind == ChannelKind::Text)
             .expect("gdm text");
         let gdm_msg1 = backend_a
-            .send_message(&gdm.id.0, &gdm_ch.id.0, "Group DM live check".into(), None)
+            .send_message(&gdm.id.0, &gdm_ch.id.0, "Group DM live check".into(), None, None)
             .await
             .expect("gdm msg1");
         wait_until("node B receives Group DM msg", Duration::from_secs(5), || {
@@ -2462,15 +3150,15 @@ mod tests {
         drop(backend_b);
 
         let off_1 = backend_a
-            .send_message(&guild.id.0, &general.id.0, "Offline guild msg 1".into(), None)
+            .send_message(&guild.id.0, &general.id.0, "Offline guild msg 1".into(), None, None)
             .await
             .expect("off 1");
         let off_2 = backend_a
-            .send_message(&guild.id.0, &general.id.0, "Offline guild msg 2".into(), None)
+            .send_message(&guild.id.0, &general.id.0, "Offline guild msg 2".into(), None, None)
             .await
             .expect("off 2");
         let off_gdm = backend_a
-            .send_message(&gdm.id.0, &gdm_ch.id.0, "Offline group DM msg".into(), None)
+            .send_message(&gdm.id.0, &gdm_ch.id.0, "Offline group DM msg".into(), None, None)
             .await
             .expect("off gdm");
 
@@ -2489,5 +3177,279 @@ mod tests {
         backend_a.shutdown_net().await;
         let _ = fs::remove_dir_all(&root_a);
         let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[tokio::test]
+    async fn two_backend_nodes_p2p_chunked_blob_resume_tamper_rejection_and_expressions() {
+        use chudcord_core::model::{BlobTransferRecord, BlobTransferState};
+        use chudcord_storage::blobs::{chunk_count, DEFAULT_CHUNK_SIZE};
+
+        let root_a = std::env::temp_dir().join(format!(
+            "chudcord-phase4-a-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let root_b = std::env::temp_dir().join(format!(
+            "chudcord-phase4-b-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let src_dir = std::env::temp_dir().join(format!(
+            "chudcord-phase4-src-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&src_dir).expect("src dir");
+
+        let backend_a = AppBackend::open(AppPaths::from_root(root_a.clone()).unwrap()).unwrap();
+        let backend_b = AppBackend::open(AppPaths::from_root(root_b.clone()).unwrap()).unwrap();
+        let _net_a = backend_a.start_net(RelayMode::Disabled).await.unwrap();
+        let net_b = backend_b.start_net(RelayMode::Disabled).await.unwrap();
+
+        // 1. Create guild on A & join on B
+        let guild = backend_a
+            .create_space("Media Guild", "Resumable 1GB+ transfers", Some("media-hub".into()))
+            .await
+            .unwrap();
+        let ticket = backend_a
+            .generate_invite_ticket(&guild.id.0, None)
+            .await
+            .unwrap();
+        backend_b.join_space_by_ticket(&ticket).await.unwrap();
+
+        let snap_a = backend_a.space_snapshot(&guild.id).unwrap();
+        let general = snap_a
+            .channels
+            .iter()
+            .find(|c| c.name == "general")
+            .expect("general");
+
+        // 2. Streaming upload of a 2.5 MiB file & P2P chunked download with live progress events
+        let big_bytes: Vec<u8> = (0..(2_560 * 1024))
+            .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+            .collect();
+        let big_path = src_dir.join("capture-2p5mb.bin");
+        fs::write(&big_path, &big_bytes).unwrap();
+        let staged = backend_a.ingest_file_path(&big_path).unwrap();
+        assert_eq!(staged.size_bytes, big_bytes.len() as u64);
+
+        let att = AttachmentRef {
+            hash: BlobHash(staged.hash.clone()),
+            filename: staged.filename.clone(),
+            mime: staged.mime.clone(),
+            size_bytes: staged.size_bytes,
+        };
+        let msg = backend_a
+            .send_message(
+                &guild.id.0,
+                &general.id.0,
+                "Check out this capture".into(),
+                None,
+                Some(vec![att.clone()]),
+            )
+            .await
+            .unwrap();
+        wait_until("node B receives message with attachment", Duration::from_secs(5), || {
+            backend_b.db.get_message(&msg.id).ok().flatten().is_some()
+        })
+        .await;
+
+        let mut rx_b = net_b.subscribe();
+        let ok = net_b
+            .download_blob_resumable(
+                &guild.id,
+                &att.hash,
+                att.filename.clone(),
+                Some(att.size_bytes),
+            )
+            .await
+            .unwrap();
+        assert!(ok, "chunked download should succeed");
+
+        let mut progress_count = 0usize;
+        let mut saw_completed = false;
+        while let Ok(ev) = rx_b.try_recv() {
+            if let NetEvent::BlobProgress(bp) = ev {
+                if bp.hash == att.hash {
+                    progress_count += 1;
+                    if bp.state == BlobTransferState::Completed {
+                        saw_completed = true;
+                    }
+                }
+            }
+        }
+        assert!(progress_count >= 3, "expected multiple BlobProgress events, got {progress_count}");
+        assert!(saw_completed, "expected Completed BlobProgress event");
+        assert_eq!(backend_b.blobs.get_bytes(&att.hash).unwrap(), big_bytes);
+
+        // 3. Interrupt mid-flight & resume cleanly from `.part` (pre-populate first 5 of 12 chunks)
+        let resume_bytes: Vec<u8> = (0..(3 * 1024 * 1024))
+            .map(|i| ((i * 13 + 7) & 0xFF) as u8)
+            .collect();
+        let resume_path = src_dir.join("resume-3mb.bin");
+        fs::write(&resume_path, &resume_bytes).unwrap();
+        let staged_res = backend_a.ingest_file_path(&resume_path).unwrap();
+        let res_hash = BlobHash(staged_res.hash.clone());
+        let total_chunks = chunk_count(resume_bytes.len() as u64, DEFAULT_CHUNK_SIZE);
+        assert_eq!(total_chunks, 12);
+
+        let mut bm = vec![0u8; (total_chunks as usize).div_ceil(8)];
+        for idx in 0..5u32 {
+            let chunk = backend_a
+                .blobs
+                .read_chunk(&res_hash, idx, DEFAULT_CHUNK_SIZE)
+                .unwrap();
+            backend_b
+                .blobs
+                .write_partial_chunk(&res_hash, idx, DEFAULT_CHUNK_SIZE, &chunk)
+                .unwrap();
+            bm[(idx / 8) as usize] |= 1 << (idx % 8);
+        }
+        backend_b
+            .db
+            .upsert_blob_transfer(
+                &BlobTransferRecord {
+                    blob_hash: res_hash.clone(),
+                    space_id: Some(guild.id.clone()),
+                    filename: "resume-3mb.bin".into(),
+                    total_bytes: resume_bytes.len() as u64,
+                    chunk_size: DEFAULT_CHUNK_SIZE as u32,
+                    total_chunks,
+                    completed_chunks: 5,
+                    state: BlobTransferState::Paused,
+                    updated_at_ms: Utc::now().timestamp_millis(),
+                },
+                &bm,
+            )
+            .unwrap();
+
+        let resumed = net_b
+            .download_blob_resumable(
+                &guild.id,
+                &res_hash,
+                "resume-3mb.bin".into(),
+                Some(resume_bytes.len() as u64),
+            )
+            .await
+            .unwrap();
+        assert!(resumed, "resumed download should complete");
+        assert_eq!(backend_b.blobs.get_bytes(&res_hash).unwrap(), resume_bytes);
+        assert!(!backend_b.blobs.partial_path(&res_hash).exists());
+
+        // Tamper rejection: corrupted chunk in `.part` fails BLAKE3 finalize and cleans up `.part`
+        let expected_tamper = b"authentic payload bytes for tamper test";
+        let tamper_hash = BlobHash::from_bytes(expected_tamper);
+        let mut corrupted = expected_tamper.to_vec();
+        corrupted[5] ^= 0xFF;
+        backend_b
+            .blobs
+            .write_partial_chunk(&tamper_hash, 0, DEFAULT_CHUNK_SIZE, &corrupted)
+            .unwrap();
+        assert!(backend_b
+            .blobs
+            .finalize_partial(&tamper_hash, expected_tamper.len() as u64)
+            .is_err());
+        assert!(!backend_b.blobs.partial_path(&tamper_hash).exists());
+        assert!(!backend_b.blobs.exists(&tamper_hash));
+
+        // 4. Sync animated emoji, sticker, animated GIF avatar, animated WebP banner & PNG splash
+        let gif_avatar = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\x00\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+        let mut webp_banner = Vec::from(&b"RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00ANIM\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00"[..]);
+        webp_banner.extend_from_slice(&[0u8; 64]);
+        let gif_emoji = b"GIF89a\x02\x00\x02\x00\x00\x00\x00;";
+        let png_sticker = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+        let png_splash = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x06\x00\x00\x00r\xb6\r$";
+
+        let av_hash = backend_a.blobs.put_bytes(gif_avatar).unwrap();
+        let bn_hash = backend_a.blobs.put_bytes(&webp_banner).unwrap();
+        let em_hash = backend_a.blobs.put_bytes(gif_emoji).unwrap();
+        let st_hash = backend_a.blobs.put_bytes(png_sticker).unwrap();
+        let sp_hash = backend_a.blobs.put_bytes(png_splash).unwrap();
+
+        let mut prof_a = backend_a.local_profile.lock().unwrap().clone();
+        prof_a.avatar_blob = Some(av_hash.clone());
+        prof_a.avatar_mime = Some("image/gif".into());
+        prof_a.banner_blob = Some(bn_hash.clone());
+        backend_a.update_profile(prof_a).await.unwrap();
+
+        backend_a
+            .update_space(
+                &guild.id.0,
+                "Media Guild".into(),
+                "Resumable 1GB+ transfers".into(),
+                Some("media-hub".into()),
+                Some(em_hash.0.clone()),
+                Some(bn_hash.0.clone()),
+                Some(sp_hash.0.clone()),
+            )
+            .await
+            .unwrap();
+
+        let saved_em = backend_a
+            .upsert_custom_emoji(
+                &guild.id.0,
+                None,
+                "PartyBlob".into(),
+                em_hash.0.clone(),
+                "image/gif".into(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved_em.name, "partyblob");
+        assert!(saved_em.animated);
+
+        backend_a
+            .upsert_custom_sticker(
+                &guild.id.0,
+                None,
+                "Rust Ferris".into(),
+                "Happy crab".into(),
+                "rust,crab".into(),
+                st_hash.0.clone(),
+                "image/png".into(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        wait_until("node B receives emoji, sticker, and splash metadata", Duration::from_secs(6), || {
+            let boot_b = backend_b.bootstrap_state().unwrap();
+            let has_em = boot_b.custom_emojis.iter().any(|e| e.name == "partyblob" && e.animated);
+            let has_st = boot_b.custom_stickers.iter().any(|s| s.name == "Rust Ferris");
+            let has_sp = backend_b
+                .db
+                .get_space(&guild.id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.splash_blob)
+                .is_some();
+            has_em && has_st && has_sp
+        })
+        .await;
+
+        backend_b.auto_fetch_space_media(&guild.id).await;
+        assert!(backend_b.blobs.exists(&av_hash));
+        assert!(backend_b.blobs.exists(&bn_hash));
+        assert!(backend_b.blobs.exists(&em_hash));
+        assert!(backend_b.blobs.exists(&st_hash));
+        assert!(backend_b.blobs.exists(&sp_hash));
+
+        // Verify MIME detection & HTTP 206 Range serving for chudblob://
+        assert_eq!(backend_b.resolve_blob_response(&format!("/{}", av_hash.0)).unwrap().1, "image/gif");
+        assert_eq!(backend_b.resolve_blob_response(&format!("/{}", bn_hash.0)).unwrap().1, "image/webp");
+        assert_eq!(backend_b.resolve_blob_response(&format!("/{}", st_hash.0)).unwrap().1, "image/png");
+        let (status, slice, mime, cr, total) = backend_b
+            .resolve_blob_http(&format!("/{}?v=2", att.hash.0), Some("bytes=0-63"))
+            .unwrap();
+        assert_eq!(status, 206);
+        assert_eq!(slice.len(), 64);
+        assert_eq!(&slice[..], &big_bytes[..64]);
+        assert_eq!(mime, "application/octet-stream");
+        assert_eq!(total, big_bytes.len() as u64);
+        assert_eq!(cr.as_deref(), Some(format!("bytes 0-63/{}", big_bytes.len()).as_str()));
+
+        backend_b.shutdown_net().await;
+        backend_a.shutdown_net().await;
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+        let _ = fs::remove_dir_all(&src_dir);
     }
 }

@@ -1524,6 +1524,7 @@ impl ChudCordApp {
                     Task::none()
                 }
                 NetEvent::GroupDmInvited { .. } => Task::none(),
+                NetEvent::BlobProgress(_) => Task::none(),
                 NetEvent::PeerError { context, error } => {
                     self.toast = Some(format!("{context}: {error}"));
                     Task::none()

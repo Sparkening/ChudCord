@@ -62,9 +62,21 @@ pub enum WireRequest {
         voice_state: Option<VoiceParticipantState>,
         space_peers: Vec<(SpaceId, Vec<PeerHint>)>,
     },
-    /// Fetch a content-addressed blob (avatar, banner, or file attachment).
+    /// Fetch a small content-addressed blob (legacy single-frame, <= 8 MiB).
     FetchBlob {
         hash: BlobHash,
+    },
+    /// Query metadata for a resumable 256 KiB chunked blob download.
+    FetchBlobMeta {
+        space_id: SpaceId,
+        hash: BlobHash,
+    },
+    /// Fetch a single encrypted 256 KiB chunk of a blob.
+    FetchBlobChunk {
+        space_id: SpaceId,
+        hash: BlobHash,
+        chunk_index: u32,
+        chunk_size: u32,
     },
     /// Ephemeral typing indicator for a text channel.
     TypingSignal {
@@ -135,6 +147,18 @@ pub enum WireResponse {
     BlobData {
         hash: BlobHash,
         data: Option<Vec<u8>>,
+    },
+    BlobMeta {
+        hash: BlobHash,
+        total_bytes: Option<u64>,
+        chunk_size: u32,
+        total_chunks: u32,
+    },
+    BlobChunk {
+        hash: BlobHash,
+        chunk_index: u32,
+        chunk_blake3: [u8; 32],
+        envelope: Option<EncryptedEnvelope>,
     },
     Error(String),
 }

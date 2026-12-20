@@ -1,6 +1,7 @@
 import React from "react";
 import { motion } from "motion/react";
 import { Award, Check, Copy, Pencil, Users } from "lucide-react";
+import { blobUrl } from "../lib/bridge";
 import {
   displayNameClass,
   profileEffectClass,
@@ -12,6 +13,7 @@ import type { PresenceStatus, UserProfile } from "../lib/types";
 
 interface ProfilePopoutProps {
   profile: UserProfile;
+  blobRevisions?: Record<string, number>;
   onClose: () => void;
   onEditProfile: () => void;
   onSetPresence: (status: PresenceStatus) => void;
@@ -27,12 +29,14 @@ const STATUSES: { value: PresenceStatus; label: string; color: string }[] = [
 
 export const ProfilePopout: React.FC<ProfilePopoutProps> = ({
   profile,
+  blobRevisions,
   onClose,
   onEditProfile,
   onSetPresence,
   onToast,
 }) => {
   const effectCls = profileEffectClass(profile.profile_effect);
+  const bannerUrl = blobUrl(profile.banner_blob, profile.banner_blob ? blobRevisions?.[profile.banner_blob] : undefined);
   return (
     <>
       <motion.div
@@ -58,13 +62,18 @@ export const ProfilePopout: React.FC<ProfilePopoutProps> = ({
         {effectCls && <span className={effectCls} aria-hidden="true" />}
         <div
           className="popout-banner"
-          style={{ background: profile.banner_color || "var(--brand)" }}
-        />
+          style={{ background: profile.banner_color || "var(--brand)", overflow: "hidden" }}
+        >
+          {bannerUrl && (
+            <img src={bannerUrl} alt="Profile banner" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+          )}
+        </div>
         <div className="popout-avatar-row">
           <Avatar
             name={profile.display_name}
             seed={profile.user_id}
             blobHash={profile.avatar_blob}
+            blobRev={profile.avatar_blob ? blobRevisions?.[profile.avatar_blob] : undefined}
             size={76}
             status={profile.presence}
             borderColor="var(--bg-floating)"

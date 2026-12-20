@@ -1,26 +1,33 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   apiAddFriendByTicket,
   apiBootstrap,
+  apiCancelBlobDownload,
+  apiCheckBlobsLocal,
   apiCreateChannel,
   apiCreateGroupDm,
   apiCreatePoll,
   apiCreateSpace,
   apiCreateThread,
   apiDeleteChannel,
+  apiDeleteCustomEmoji,
+  apiDeleteCustomSticker,
   apiDeleteGuildRole,
   apiDeleteMessage,
   apiEditMessage,
   apiGenerateFriendTicket,
   apiGenerateInviteTicket,
+  apiIngestFilePaths,
   apiJoinSpaceByTicket,
   apiKickMember,
   apiLeaveSpace,
+  apiPauseBlobDownload,
   apiSendMessage,
   apiSendTyping,
   apiSetMemberGuildRoles,
   apiSpaceSnapshot,
+  apiStartBlobDownload,
   apiStartDmWithUser,
   apiTogglePinMessage,
   apiToggleReaction,
@@ -29,8 +36,11 @@ import {
   apiUpdateProfile,
   apiUpdateSpace,
   apiUpdateSpaceMemberProfile,
+  apiUpsertCustomEmoji,
+  apiUpsertCustomSticker,
   apiUpsertGuildRole,
   apiVotePoll,
+  isTauri,
   subscribeToBackendEvents,
 } from "./lib/bridge";
 import { EASE_FLUID, TRANSITION_DRAWER, TRANSITION_EXIT } from "./lib/motion";
@@ -38,6 +48,8 @@ import {
   PERMISSIONS,
   isBaseTheme,
   type AppConfig,
+  type AttachmentRef,
+  type BlobProgressEvent,
   type BootstrapState,
   type Channel,
   type ChannelKind,
@@ -48,6 +60,7 @@ import {
   type Space,
   type SpaceMemberProfile,
   type SpaceSnapshot,
+  type StagedAttachment,
   type ThemeId,
   type TypingPeerState,
   type UserProfile,
@@ -62,6 +75,7 @@ import { FriendsView } from "./components/FriendsView";
 import { ProfilePopout } from "./components/ProfilePopout";
 import { ContextMenu } from "./components/ContextMenu";
 import { SettingsModal } from "./components/SettingsModal";
+import { ImageRemixModal } from "./components/ImageRemixModal";
 import {
   ChannelEditorModal,
   CreateJoinServerModal,
@@ -69,6 +83,7 @@ import {
   DmConnectModal,
   InviteModal,
   ServerSettingsModal,
+  type ServerSettingsTab,
 } from "./components/Phase3Modals";
 
 export const App: React.FC = () => {
@@ -102,7 +117,16 @@ export const App: React.FC = () => {
   const [dmConnectModal, setDmConnectModal] = useState<{ open: boolean; tab: "group" | "friend" }>({ open: false, tab: "group" });
   const [channelModal, setChannelModal] = useState<{ open: boolean; kind: ChannelKind; editing: Channel | null }>({ open: false, kind: "Text", editing: null });
   const [pollModalOpen, setPollModalOpen] = useState(false);
-  const [serverSettings, setServerSettings] = useState<{ open: boolean; spaceId: string | null; tab: "overview" | "roles" | "members" }>({ open: false, spaceId: null, tab: "overview" });
+  const [serverSettings, setServerSettings] = useState<{ open: boolean; spaceId: string | null; tab: ServerSettingsTab }>({ open: false, spaceId: null, tab: "overview" });
+
+  // Phase 4 state: blobs, resumable transfers, staged uploads, Remix & drag-drop
+  const [blobRevisions, setBlobRevisions] = useState<Record<string, number>>({});
+  const [blobTransfers, setBlobTransfers] = useState<Record<string, BlobProgressEvent>>({});
+  const [localBlobs, setLocalBlobs] = useState<Record<string, boolean>>({});
+  const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([]);
+  const [remixTarget, setRemixTarget] = useState<{ open: boolean; src: string | null; filename: string }>({ open: false, src: null, filename: "remix.png" });
+  const [isDragHover, setIsDragHover] = useState(false);
+  const previewTimersRef = useRef<Record<string, number>>({});
 
   const [toast, setToast] = useState<string | null>(null);
 
@@ -161,6 +185,8 @@ export const App: React.FC = () => {
                 ...prev,
                 spaces: payload.spaces,
                 profiles: { ...prev.profiles, ...payload.profiles },
+                custom_emojis: payload.custom_emojis ?? prev.custom_emojis,
+                custom_stickers: payload.custom_stickers ?? prev.custom_stickers,
               }
             : prev
         );
@@ -173,12 +199,39 @@ export const App: React.FC = () => {
                 ...prev,
                 spaces: payload.spaces,
                 profiles: { ...prev.profiles, ...payload.profiles },
+                custom_emojis: payload.custom_emojis ?? prev.custom_emojis,
+                custom_stickers: payload.custom_stickers ?? prev.custom_stickers,
               }
             : prev
         );
         setSnapshots((prev) => ({ ...prev, [payload.space_id]: payload.snapshot }));
         const incoming = payload.spaces.find((s) => s.id === payload.space_id);
         if (incoming) showToast(`New encrypted conversation: ${incoming.name}`);
+      },
+      onBlobFetched: ({ hash }) => {
+        setLocalBlobs((prev) => ({ ...prev, [hash]: true }));
+        setBlobRevisions((prev) => ({ ...prev, [hash]: (prev[hash] ?? 0) + 1 }));
+      },
+      onBlobProgress: (ev) => {
+        setBlobTransfers((prev) => ({ ...prev, [ev.hash]: ev }));
+        if (ev.state === "Completed") {
+          setLocalBlobs((prev) => ({ ...prev, [ev.hash]: true }));
+          setBlobRevisions((prev) => ({ ...prev, [ev.hash]: (prev[ev.hash] ?? 0) + 1 }));
+        }
+      },
+      onFilesDragHover: (hovering) => {
+        setIsDragHover(hovering);
+      },
+      onFilesDropped: (paths) => {
+        setIsDragHover(false);
+        void apiIngestFilePaths(paths)
+          .then((items) => {
+            if (items.length > 0) {
+              setStagedAttachments((prev) => [...prev, ...items]);
+              showToast(`Staged ${items.length} file${items.length === 1 ? "" : "s"} for P2P upload`);
+            }
+          })
+          .catch((e) => showToast(String(e)));
       },
       onTyping: (payload) => {
         const expires = Date.now() + 4500;
@@ -230,6 +283,7 @@ export const App: React.FC = () => {
         setChannelModal((p) => ({ ...p, open: false }));
         setPollModalOpen(false);
         setServerSettings((p) => ({ ...p, open: false }));
+        setRemixTarget((p) => ({ ...p, open: false }));
       }
     };
     window.addEventListener("keydown", onKey);
@@ -308,11 +362,130 @@ export const App: React.FC = () => {
     [typingPeers, currentChannel]
   );
 
-  const handleSendMessage = async (content: string, replyTo: string | null) => {
+  const handleSendMessage = async (
+    content: string,
+    replyTo: string | null,
+    attachments?: AttachmentRef[]
+  ) => {
     if (!currentSpaceId || !currentChannel) return;
-    await apiSendMessage(currentSpaceId, currentChannel.id, content, replyTo);
+    await apiSendMessage(currentSpaceId, currentChannel.id, content, replyTo, attachments);
+    if (attachments) {
+      setLocalBlobs((prev) => {
+        const next = { ...prev };
+        for (const a of attachments) next[a.hash] = true;
+        return next;
+      });
+    }
     await loadSnapshot(currentSpaceId);
   };
+
+  const handleStartDownload = (spaceId: string, att: AttachmentRef) => {
+    if (isTauri()) {
+      void apiStartBlobDownload(spaceId, att.hash, att.filename, att.size_bytes).catch((e) =>
+        showToast(String(e))
+      );
+      return;
+    }
+    // Browser preview (!isTauri()) simulated resumable chunked download for UI QA
+    if (previewTimersRef.current[att.hash]) return;
+    const total = att.size_bytes || 100 * 1024 * 1024;
+    const existing = blobTransfers[att.hash];
+    let done = existing && existing.state === "Paused" ? existing.bytes_transferred : 0;
+    const step = Math.max(total / 25, 1024 * 1024);
+    const totalChunks = Math.max(1, Math.ceil(total / (256 * 1024)));
+    setBlobTransfers((prev) => ({
+      ...prev,
+      [att.hash]: {
+        hash: att.hash,
+        space_id: spaceId,
+        filename: att.filename,
+        bytes_transferred: done,
+        total_bytes: total,
+        speed_bps: Math.round(step * 5),
+        completed_chunks: Math.floor((done / total) * totalChunks),
+        total_chunks: totalChunks,
+        state: "InProgress",
+        error: null,
+      },
+    }));
+    previewTimersRef.current[att.hash] = window.setInterval(() => {
+      done = Math.min(total, done + step);
+      const finished = done >= total;
+      setBlobTransfers((prev) => ({
+        ...prev,
+        [att.hash]: {
+          hash: att.hash,
+          space_id: spaceId,
+          filename: att.filename,
+          bytes_transferred: done,
+          total_bytes: total,
+          speed_bps: finished ? 0 : Math.round(step * 5),
+          completed_chunks: Math.floor((done / total) * totalChunks),
+          total_chunks: totalChunks,
+          state: finished ? "Completed" : "InProgress",
+          error: null,
+        },
+      }));
+      if (finished) {
+        window.clearInterval(previewTimersRef.current[att.hash]);
+        delete previewTimersRef.current[att.hash];
+        setLocalBlobs((prev) => ({ ...prev, [att.hash]: true }));
+        showToast(`Verified & saved ${att.filename} (BLAKE3)`);
+      }
+    }, 200);
+  };
+
+  const handlePauseDownload = (hash: string) => {
+    if (isTauri()) {
+      void apiPauseBlobDownload(hash);
+      return;
+    }
+    const id = previewTimersRef.current[hash];
+    if (id) {
+      window.clearInterval(id);
+      delete previewTimersRef.current[hash];
+    }
+    setBlobTransfers((prev) => {
+      const curr = prev[hash];
+      return curr ? { ...prev, [hash]: { ...curr, state: "Paused", speed_bps: 0 } } : prev;
+    });
+  };
+
+  const handleCancelDownload = (hash: string) => {
+    if (isTauri()) {
+      void apiCancelBlobDownload(hash);
+      return;
+    }
+    const id = previewTimersRef.current[hash];
+    if (id) {
+      window.clearInterval(id);
+      delete previewTimersRef.current[hash];
+    }
+    setBlobTransfers((prev) => {
+      const next = { ...prev };
+      delete next[hash];
+      return next;
+    });
+  };
+
+  // Query local availability of message attachments when active snapshot changes
+  useEffect(() => {
+    if (!currentSnap || !isTauri()) return;
+    const hashes: string[] = [];
+    for (const msgs of Object.values(currentSnap.messages)) {
+      for (const m of msgs) {
+        for (const a of m.attachments ?? []) {
+          if (a.hash && !localBlobs[a.hash] && !hashes.includes(a.hash)) {
+            hashes.push(a.hash);
+          }
+        }
+      }
+    }
+    if (hashes.length === 0) return;
+    void apiCheckBlobsLocal(hashes).then((res) => {
+      setLocalBlobs((prev) => ({ ...prev, ...res }));
+    });
+  }, [currentSnap, localBlobs]);
 
   const handleEditMessage = async (messageId: string, newContent: string) => {
     if (!currentSpaceId) return;
@@ -520,6 +693,7 @@ export const App: React.FC = () => {
           folders={boot.folders}
           activeView={activeView}
           activeSpaceId={activeSpaceId}
+          blobRevisions={blobRevisions}
           onSelectHome={() => {
             setActiveView("home");
             setActiveHomeTab("friends");
@@ -550,6 +724,7 @@ export const App: React.FC = () => {
             activeVoiceChannelId={activeVoice?.channelId ?? null}
             localProfile={boot.profile}
             myPermissions={currentPermissions}
+            blobRevisions={blobRevisions}
             onSelectChannel={handleSelectChannel}
             onSelectFriends={() => setActiveHomeTab("friends")}
             onSelectDm={(id) => void handleSelectDm(id)}
@@ -597,6 +772,7 @@ export const App: React.FC = () => {
               >
                 <MainChat
                   spaceId={currentSpaceId ?? ""}
+                  spaces={boot.spaces}
                   channel={currentChannel}
                   messages={
                     currentChannel
@@ -616,6 +792,13 @@ export const App: React.FC = () => {
                   members={currentSnap?.members ?? []}
                   roles={currentSnap?.roles ?? []}
                   profiles={boot.profiles}
+                  customEmojis={boot.custom_emojis ?? []}
+                  customStickers={boot.custom_stickers ?? []}
+                  blobRevisions={blobRevisions}
+                  blobTransfers={blobTransfers}
+                  localBlobs={localBlobs}
+                  stagedAttachments={stagedAttachments}
+                  isDragHover={isDragHover}
                   localUserId={boot.user_id}
                   myPermissions={currentPermissions}
                   typingPeers={activeChannelTyping}
@@ -625,6 +808,14 @@ export const App: React.FC = () => {
                   dmAvatarSeed={dmPeerProfile?.user_id}
                   onToggleMemberList={() => setShowMemberList((v) => !v)}
                   onSendMessage={handleSendMessage}
+                  onStageAttachments={(items) => setStagedAttachments((prev) => [...prev, ...items])}
+                  onRemoveStagedAttachment={(hash) =>
+                    setStagedAttachments((prev) => prev.filter((a) => a.hash !== hash))
+                  }
+                  onOpenRemix={(src, filename) => setRemixTarget({ open: true, src, filename })}
+                  onStartDownload={handleStartDownload}
+                  onPauseDownload={handlePauseDownload}
+                  onCancelDownload={handleCancelDownload}
                   onEditMessage={handleEditMessage}
                   onDeleteMessage={handleDeleteMessage}
                   onTogglePin={handleTogglePin}
@@ -653,6 +844,7 @@ export const App: React.FC = () => {
                       {dmPeerProfile ? (
                         <DmProfilePanel
                           profile={dmPeerProfile}
+                          blobRevisions={blobRevisions}
                           onOpenFullProfile={() => setSettingsTab("profile")}
                         />
                       ) : (
@@ -660,6 +852,7 @@ export const App: React.FC = () => {
                           members={currentSnap?.members ?? []}
                           roles={currentSnap?.roles ?? []}
                           profiles={boot.profiles}
+                          blobRevisions={blobRevisions}
                           localUserId={boot.user_id}
                           myPermissions={currentPermissions}
                           ownerId={currentSpace?.owner_id}
@@ -737,6 +930,7 @@ export const App: React.FC = () => {
         {popoutOpen && (
           <ProfilePopout
             profile={boot.profile}
+            blobRevisions={blobRevisions}
             onClose={() => setPopoutOpen(false)}
             onEditProfile={() => setSettingsTab("profile")}
             onSetPresence={handleSetPresence}
@@ -754,6 +948,7 @@ export const App: React.FC = () => {
             profile={boot.profile}
             config={boot.config}
             spaces={boot.spaces}
+            blobRevisions={blobRevisions}
             activeTheme={activeTheme}
             compactMode={compactMode}
             onClose={() => setSettingsTab(null)}
@@ -778,6 +973,7 @@ export const App: React.FC = () => {
       <InviteModal
         open={!!inviteSpace}
         space={inviteSpace}
+        blobRevisions={blobRevisions}
         canManageGuild={
           inviteSpace?.id === currentSpaceId
             ? (BigInt(currentPermissions) & BigInt(PERMISSIONS.ADMINISTRATOR)) !== 0n ||
@@ -843,13 +1039,24 @@ export const App: React.FC = () => {
         space={srvSettingsSpace}
         roles={srvSettingsSnap?.roles ?? []}
         members={srvSettingsSnap?.members ?? []}
+        customEmojis={boot.custom_emojis ?? []}
+        customStickers={boot.custom_stickers ?? []}
+        blobRevisions={blobRevisions}
         profiles={boot.profiles}
         localUserId={boot.user_id}
         myPermissions={srvSettingsSnap?.my_permissions ?? currentPermissions}
         onClose={() => setServerSettings((p) => ({ ...p, open: false }))}
-        onUpdateSpace={async (name, description, vanitySlug) => {
+        onUpdateSpace={async (name, description, vanitySlug, iconBlob, bannerBlob, splashBlob) => {
           if (!srvSettingsSpace) return;
-          const updated = await apiUpdateSpace(srvSettingsSpace.id, name, description, vanitySlug);
+          const updated = await apiUpdateSpace(
+            srvSettingsSpace.id,
+            name,
+            description,
+            vanitySlug,
+            iconBlob,
+            bannerBlob,
+            splashBlob
+          );
           setBoot((prev) =>
             prev
               ? { ...prev, spaces: prev.spaces.map((s) => (s.id === updated.id ? updated : s)) }
@@ -889,6 +1096,84 @@ export const App: React.FC = () => {
           await apiKickMember(srvSettingsSpace.id, targetUserId);
           await loadSnapshot(srvSettingsSpace.id);
         }}
+        onUpsertEmoji={async (emojiId, name, blobHash, mime, animated) => {
+          if (!srvSettingsSpace) return;
+          const saved = await apiUpsertCustomEmoji(
+            srvSettingsSpace.id,
+            emojiId,
+            name,
+            blobHash,
+            mime,
+            animated
+          );
+          setBoot((prev) => {
+            if (!prev) return prev;
+            const list = prev.custom_emojis ?? [];
+            const exists = list.some((e) => e.id === saved.id);
+            return {
+              ...prev,
+              custom_emojis: exists
+                ? list.map((e) => (e.id === saved.id ? saved : e))
+                : [...list, saved],
+            };
+          });
+        }}
+        onDeleteEmoji={async (emojiId) => {
+          if (!srvSettingsSpace) return;
+          await apiDeleteCustomEmoji(srvSettingsSpace.id, emojiId);
+          setBoot((prev) =>
+            prev
+              ? { ...prev, custom_emojis: (prev.custom_emojis ?? []).filter((e) => e.id !== emojiId) }
+              : prev
+          );
+          showToast("Deleted emoji");
+        }}
+        onUpsertSticker={async (stickerId, name, description, tags, blobHash, mime, animated) => {
+          if (!srvSettingsSpace) return;
+          const saved = await apiUpsertCustomSticker(
+            srvSettingsSpace.id,
+            stickerId,
+            name,
+            description,
+            tags,
+            blobHash,
+            mime,
+            animated
+          );
+          setBoot((prev) => {
+            if (!prev) return prev;
+            const list = prev.custom_stickers ?? [];
+            const exists = list.some((s) => s.id === saved.id);
+            return {
+              ...prev,
+              custom_stickers: exists
+                ? list.map((s) => (s.id === saved.id ? saved : s))
+                : [...list, saved],
+            };
+          });
+        }}
+        onDeleteSticker={async (stickerId) => {
+          if (!srvSettingsSpace) return;
+          await apiDeleteCustomSticker(srvSettingsSpace.id, stickerId);
+          setBoot((prev) =>
+            prev
+              ? { ...prev, custom_stickers: (prev.custom_stickers ?? []).filter((s) => s.id !== stickerId) }
+              : prev
+          );
+          showToast("Deleted sticker");
+        }}
+        onToast={showToast}
+      />
+
+      <ImageRemixModal
+        open={remixTarget.open}
+        initialSrc={remixTarget.src}
+        initialFilename={remixTarget.filename}
+        customEmojis={boot.custom_emojis ?? []}
+        customStickers={boot.custom_stickers ?? []}
+        blobRevisions={blobRevisions}
+        onClose={() => setRemixTarget((p) => ({ ...p, open: false }))}
+        onAttach={(att) => setStagedAttachments((prev) => [...prev, att])}
         onToast={showToast}
       />
 

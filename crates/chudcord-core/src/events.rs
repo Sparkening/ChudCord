@@ -127,6 +127,8 @@ pub enum EventPayload {
     },
     SpaceBrandingUpdated {
         banner_blob: Option<BlobHash>,
+        #[serde(default)]
+        splash_blob: Option<BlobHash>,
         vanity_slug: Option<String>,
     },
     GroupDmCreated {

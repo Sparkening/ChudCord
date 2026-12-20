@@ -10,6 +10,7 @@ interface ServerRailProps {
   folders: ServerFolder[];
   activeView: "home" | "guild";
   activeSpaceId: string | null;
+  blobRevisions?: Record<string, number>;
   onSelectHome: () => void;
   onSelectSpace: (spaceId: string) => void;
   onOpenCreateGuild: () => void;
@@ -26,6 +27,7 @@ export const ServerRail: React.FC<ServerRailProps> = ({
   folders,
   activeView,
   activeSpaceId,
+  blobRevisions,
   onSelectHome,
   onSelectSpace,
   onOpenCreateGuild,
@@ -51,7 +53,7 @@ export const ServerRail: React.FC<ServerRailProps> = ({
   const renderGuildIcon = (sp: Space) => {
     const isActive = activeView === "guild" && activeSpaceId === sp.id;
     const hasUnread = (sp.unread ?? 0) > 0;
-    const imgUrl = blobUrl(sp.icon_blob);
+    const imgUrl = blobUrl(sp.icon_blob, sp.icon_blob ? blobRevisions?.[sp.icon_blob] : undefined);
     return (
       <div
         key={sp.id}

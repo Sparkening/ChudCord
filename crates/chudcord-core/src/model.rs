@@ -440,6 +440,8 @@ pub struct Space {
     #[serde(default)]
     pub banner_blob: Option<BlobHash>,
     #[serde(default)]
+    pub splash_blob: Option<BlobHash>,
+    #[serde(default)]
     pub vanity_slug: Option<String>,
     pub owner_id: UserId,
     pub is_dm: bool,

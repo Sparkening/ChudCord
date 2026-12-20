@@ -10,6 +10,7 @@ import {
   Mic,
   Palette,
   Pencil,
+  Pipette,
   Play,
   Plus,
   Search,
@@ -30,6 +31,7 @@ import {
   profileEffectClass,
   profileFrameClass,
 } from "../lib/customization";
+import { apiPickFiles, blobUrl } from "../lib/bridge";
 import { EASE_FLUID, SPRING_GLIDE, SPRING_POP, TRANSITION_EXIT } from "../lib/motion";
 import { Avatar } from "./Avatar";
 import type {
@@ -85,6 +87,7 @@ interface SettingsModalProps {
   profile: UserProfile;
   config: AppConfig;
   spaces: Space[];
+  blobRevisions?: Record<string, number>;
   activeTheme: ThemeId;
   compactMode: boolean;
   onClose: () => void;
@@ -103,6 +106,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   profile,
   config,
   spaces,
+  blobRevisions,
   activeTheme,
   compactMode,
   onClose,
@@ -303,34 +307,91 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           <div className="profile-card-section">
+            <span className="section-kicker">Avatar & Banner (PNG / GIF / WebP / APNG)</span>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button
+                className="btn-secondary"
+                style={{ fontSize: 12, padding: "6px 10px", display: "inline-flex", alignItems: "center", gap: 5 }}
+                onClick={async () => {
+                  const picked = await apiPickFiles(false, "image");
+                  if (picked[0]) {
+                    setDraftProfile({
+                      ...draftProfile,
+                      avatar_blob: picked[0].hash,
+                      avatar_mime: picked[0].mime,
+                    });
+                    onToast(`Staged avatar: ${picked[0].filename}`);
+                  }
+                }}
+              >
+                <Upload size={13} /> Change Avatar
+              </button>
+              {draftProfile.avatar_blob && (
+                <button
+                  className="btn-secondary"
+                  style={{ fontSize: 12, padding: "6px 8px" }}
+                  onClick={() => setDraftProfile({ ...draftProfile, avatar_blob: null, avatar_mime: null })}
+                >
+                  Remove
+                </button>
+              )}
+              <button
+                className="btn-secondary"
+                style={{ fontSize: 12, padding: "6px 10px", display: "inline-flex", alignItems: "center", gap: 5 }}
+                onClick={async () => {
+                  const picked = await apiPickFiles(false, "image");
+                  if (picked[0]) {
+                    setDraftProfile({ ...draftProfile, banner_blob: picked[0].hash });
+                    onToast(`Staged banner: ${picked[0].filename}`);
+                  }
+                }}
+              >
+                <Upload size={13} /> Change Banner
+              </button>
+              {draftProfile.banner_blob && (
+                <button
+                  className="btn-secondary"
+                  style={{ fontSize: 12, padding: "6px 8px" }}
+                  onClick={() => setDraftProfile({ ...draftProfile, banner_blob: null })}
+                >
+                  Remove
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="profile-card-section">
             <span className="section-kicker">Theme & Banner Colours</span>
             <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, color: "var(--text-secondary)" }}>
+              <label className="color-swatch-trigger" title="Banner color">
+                <span className="color-swatch-dot" style={{ background: draftProfile.banner_color || "#5865f2" }} />
+                <span>Banner</span>
+                <Pipette size={11} color="var(--text-muted)" />
                 <input
                   type="color"
                   value={draftProfile.banner_color || "#5865f2"}
                   onChange={(e) => setDraftProfile({ ...draftProfile, banner_color: e.target.value })}
-                  style={{ width: 28, height: 24, border: "none", borderRadius: 4, background: "none", cursor: "pointer" }}
                 />
-                Banner
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, color: "var(--text-secondary)" }}>
+              <label className="color-swatch-trigger" title="Primary color">
+                <span className="color-swatch-dot" style={{ background: draftProfile.accent_primary || "#5865f2" }} />
+                <span>Primary</span>
+                <Pipette size={11} color="var(--text-muted)" />
                 <input
                   type="color"
                   value={draftProfile.accent_primary || "#5865f2"}
                   onChange={(e) => setDraftProfile({ ...draftProfile, accent_primary: e.target.value })}
-                  style={{ width: 28, height: 24, border: "none", borderRadius: 4, background: "none", cursor: "pointer" }}
                 />
-                Primary
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, color: "var(--text-secondary)" }}>
+              <label className="color-swatch-trigger" title="Accent color">
+                <span className="color-swatch-dot" style={{ background: draftProfile.accent_secondary || "#eb459e" }} />
+                <span>Accent</span>
+                <Pipette size={11} color="var(--text-muted)" />
                 <input
                   type="color"
                   value={draftProfile.accent_secondary || "#eb459e"}
                   onChange={(e) => setDraftProfile({ ...draftProfile, accent_secondary: e.target.value })}
-                  style={{ width: 28, height: 24, border: "none", borderRadius: 4, background: "none", cursor: "pointer" }}
                 />
-                Accent
               </label>
             </div>
           </div>
@@ -382,13 +443,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               style={{
                 height: 100,
                 background: draftProfile.banner_color || "var(--brand)",
+                overflow: "hidden",
               }}
-            />
+            >
+              {draftProfile.banner_blob && (
+                <img
+                  src={blobUrl(draftProfile.banner_blob, blobRevisions?.[draftProfile.banner_blob]) ?? undefined}
+                  alt="Banner preview"
+                  style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                />
+              )}
+            </div>
             <div className="popout-avatar-row" style={{ marginTop: -44 }}>
               <Avatar
                 name={draftProfile.display_name}
                 seed={draftProfile.user_id}
                 blobHash={draftProfile.avatar_blob}
+                blobRev={draftProfile.avatar_blob ? blobRevisions?.[draftProfile.avatar_blob] : undefined}
                 size={84}
                 status={draftProfile.presence}
                 borderColor="var(--bg-floating)"
@@ -568,6 +639,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       <motion.div
         key="settings-card"
         className="settings-modal"
+        role="dialog"
+        aria-label="User Settings"
         initial={{ opacity: 0, scale: 0.95, y: 12 }}
         animate={{ opacity: 1, scale: 1, y: 0, transition: { duration: 0.24, ease: EASE_FLUID } }}
         exit={{ opacity: 0, scale: 0.96, y: 8, transition: TRANSITION_EXIT }}

@@ -49,6 +49,10 @@ impl BlobStore {
         self.dir.join(format!("{safe_hex}.part"))
     }
 
+    pub fn remove_partial(&self, hash: &BlobHash) {
+        let _ = fs::remove_file(self.partial_path(hash));
+    }
+
     pub fn exists(&self, hash: &BlobHash) -> bool {
         self.blob_path(hash).is_file()
     }
@@ -124,6 +128,64 @@ impl BlobStore {
             return Err(StorageError::NotFound(format!("blob {}", hash.0)));
         }
         Ok(fs::read(path)?)
+    }
+
+    /// Read up to `max_bytes` from the start of a finalized blob (for fast MIME & animation sniffing).
+    pub fn read_header_bytes(&self, hash: &BlobHash, max_bytes: usize) -> StorageResult<Vec<u8>> {
+        let path = self.blob_path(hash);
+        if !path.is_file() {
+            return Err(StorageError::NotFound(format!("blob {}", hash.0)));
+        }
+        let mut file = File::open(path)?;
+        let len = (file.metadata()?.len() as usize).min(max_bytes);
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Read an arbitrary byte slice `[start, start + len)` from a finalized blob without loading it all into RAM.
+    pub fn read_byte_range(&self, hash: &BlobHash, start: u64, len: usize) -> StorageResult<Vec<u8>> {
+        let path = self.blob_path(hash);
+        if !path.is_file() {
+            return Err(StorageError::NotFound(format!("blob {}", hash.0)));
+        }
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if start >= file_len || len == 0 {
+            return Ok(Vec::new());
+        }
+        let to_read = ((file_len - start) as usize).min(len);
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; to_read];
+        file.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Stream a finalized blob to `dest` in 256 KiB chunks without loading the whole file into RAM.
+    pub fn export_blob_streaming(&self, hash: &BlobHash, dest: &Path) -> StorageResult<u64> {
+        let src_path = self.blob_path(hash);
+        if !src_path.is_file() {
+            return Err(StorageError::NotFound(format!("blob {}", hash.0)));
+        }
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut src = File::open(src_path)?;
+        let mut dst = File::create(dest)?;
+        let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+        let mut total = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+            total = total.saturating_add(n as u64);
+        }
+        dst.flush()?;
+        Ok(total)
     }
 
     /// Read a single chunk from a finalized blob without loading the full file into memory.
@@ -304,4 +366,50 @@ impl BlobStore {
         }
         Ok(freed)
     }
+}
+
+/// Sniff MIME type from leading file magic bytes.
+pub fn sniff_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        "video/mp4"
+    } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        "video/webm"
+    } else if bytes.starts_with(b"OggS") {
+        "audio/ogg"
+    } else if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] == 0xFB || bytes[1] == 0xF3))
+    {
+        "audio/mpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        "audio/wav"
+    } else if bytes.starts_with(b"fLaC") {
+        "audio/flac"
+    } else if bytes.starts_with(b"%PDF-") {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Detect animated GIF, animated WebP (`ANIM` chunk), or APNG (`acTL` chunk) from leading bytes.
+pub fn is_animated_image(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return true;
+    }
+    let slice = &bytes[..bytes.len().min(4096)];
+    if slice.len() >= 12 && &slice[0..4] == b"RIFF" && &slice[8..12] == b"WEBP" {
+        return slice.windows(4).any(|w| w == b"ANIM");
+    }
+    if slice.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return slice.windows(4).any(|w| w == b"acTL");
+    }
+    false
 }

@@ -3,10 +3,14 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   PERMISSIONS,
   type AppConfig,
+  type AttachmentRef,
+  type BlobProgressEvent,
   type BootstrapState,
   type Channel,
   type ChannelKind,
   type ChatMessage,
+  type CustomEmoji,
+  type CustomSticker,
   type GuildRole,
   type Poll,
   type PollOption,
@@ -15,6 +19,7 @@ import {
   type SpaceMemberProfile,
   type SpaceSnapshot,
   type SpaceSyncedPayload,
+  type StagedAttachment,
   type TypingEventPayload,
   type UserProfile,
 } from "./types";
@@ -23,10 +28,23 @@ export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export function blobUrl(hash: string | null | undefined): string | null {
+export function blobUrl(hash: string | null | undefined, revision?: number): string | null {
   if (!hash) return null;
-  if (hash.startsWith("http") || hash.startsWith("data:")) return hash;
-  return `chudblob://localhost/${hash}`;
+  if (hash.startsWith("http") || hash.startsWith("data:") || hash.startsWith("blob:")) return hash;
+  const suffix = revision ? `?v=${revision}` : "";
+  return `chudblob://localhost/${hash}${suffix}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let u = 0;
+  while (value >= 1024 && u < units.length - 1) {
+    value /= 1024;
+    u++;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(value >= 10 ? 1 : 2)} ${units[u]}`;
 }
 
 export function rgbHex(colorRgb: number): string {
@@ -243,6 +261,7 @@ function buildBrowserPreviewState(): {
       description: "Serverless P2P Discord clone built in Rust + Iroh QUIC.",
       icon_blob: null,
       banner_blob: null,
+      splash_blob: null,
       vanity_slug: "chudcord",
       owner_id: me,
       is_dm: false,
@@ -259,6 +278,7 @@ function buildBrowserPreviewState(): {
       description: "Tile-Delta 4K60 & 384kbps Opus benchmarks.",
       icon_blob: null,
       banner_blob: null,
+      splash_blob: null,
       vanity_slug: "rust-lab",
       owner_id: me,
       is_dm: false,
@@ -275,6 +295,7 @@ function buildBrowserPreviewState(): {
       description: "Late night voice & gaming.",
       icon_blob: null,
       banner_blob: null,
+      splash_blob: null,
       vanity_slug: "dino",
       owner_id: fynn,
       is_dm: false,
@@ -291,6 +312,7 @@ function buildBrowserPreviewState(): {
       description: "Direct Message",
       icon_blob: null,
       banner_blob: null,
+      splash_blob: null,
       vanity_slug: null,
       owner_id: me,
       is_dm: true,
@@ -305,6 +327,7 @@ function buildBrowserPreviewState(): {
       description: "Direct Message",
       icon_blob: null,
       banner_blob: null,
+      splash_blob: null,
       vanity_slug: null,
       owner_id: me,
       is_dm: true,
@@ -319,6 +342,7 @@ function buildBrowserPreviewState(): {
       description: "Encrypted Group DM",
       icon_blob: null,
       banner_blob: null,
+      splash_blob: null,
       vanity_slug: null,
       owner_id: me,
       is_dm: true,
@@ -446,10 +470,23 @@ function buildBrowserPreviewState(): {
             space_id: "sp-hq",
             channel_id: "c-gen",
             author_id: kotti,
-            content: "The hover toolbar, role-colored member list, and thought-bubble profile popout look ridiculously crisp at `1440×900`.",
+            content: "The hover toolbar, role-colored member list, and thought-bubble profile popout look ridiculously crisp at `1440×900`. :party_blob: :rust_spin:",
             reply_to: null,
-            attachments: [],
-            reactions: { "✅": [me] },
+            attachments: [
+              {
+                hash: "data:image/svg+xml;utf8," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#5865f2"/><stop offset="50%" stop-color="#9b59b6"/><stop offset="100%" stop-color="#eb459e"/></linearGradient></defs><rect width="640" height="320" rx="18" fill="url(#g)"/><circle cx="520" cy="70" r="95" fill="rgba(255,255,255,0.12)"/><circle cx="110" cy="270" r="120" fill="rgba(0,0,0,0.18)"/><text x="44" y="138" fill="#ffffff" font-family="Inter,sans-serif" font-size="38" font-weight="800">ChudCord P2P Capture</text><text x="44" y="182" fill="rgba(255,255,255,0.88)" font-family="Inter,sans-serif" font-size="20">Zero servers · 256 KiB BLAKE3 chunks · Remix ready</text><rect x="44" y="218" width="168" height="38" rx="19" fill="rgba(0,0,0,0.32)"/><text x="66" y="243" fill="#fff" font-family="monospace" font-size="16" font-weight="700">4K 60 FPS</text></svg>`),
+                filename: "chudcord-preview-card.png",
+                mime: "image/png",
+                size_bytes: 284120,
+              },
+              {
+                hash: "preview-large-archive-1p24gb",
+                filename: "chudcord-4k60-capture-pack.tar.zst",
+                mime: "application/zstd",
+                size_bytes: 1331439861,
+              },
+            ],
+            reactions: { "✅": [me], ":party_blob:": [me, fynn] },
             super_reactions: {},
             pinned: false,
             thread_id: null,
@@ -710,6 +747,28 @@ function buildBrowserPreviewState(): {
     },
   };
 
+  const mkEmojiSvg = (bg1: string, bg2: string, glyph: string, pulse = false) =>
+    "data:image/svg+xml;utf8," +
+    encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><defs><linearGradient id="e" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bg1}"/><stop offset="100%" stop-color="${bg2}"/></linearGradient></defs><rect x="4" y="4" width="56" height="56" rx="18" fill="url(#e)">${pulse ? '<animateTransform attributeName="transform" type="rotate" from="0 32 32" to="360 32 32" dur="3.5s" repeatCount="indefinite"/>' : ""}</rect><text x="32" y="41" text-anchor="middle" font-size="28">${glyph}</text></svg>`
+    );
+
+  const custom_emojis: CustomEmoji[] = [
+    { id: "ce-1", space_id: "sp-hq", name: "party_blob", blob_hash: mkEmojiSvg("#ec4899", "#8b5cf6", "🎉", true), mime: "image/gif", animated: true, created_by: me, created_at_ms: now - 86400000 * 5 },
+    { id: "ce-2", space_id: "sp-hq", name: "rust_spin", blob_hash: mkEmojiSvg("#f97316", "#ea580c", "🦀", true), mime: "image/gif", animated: true, created_by: fynn, created_at_ms: now - 86400000 * 4 },
+    { id: "ce-3", space_id: "sp-hq", name: "chud_crown", blob_hash: mkEmojiSvg("#5865f2", "#3b82f6", "👑", false), mime: "image/png", animated: false, created_by: me, created_at_ms: now - 86400000 * 3 },
+    { id: "ce-4", space_id: "sp-hq", name: "zero_srv", blob_hash: mkEmojiSvg("#10b981", "#059669", "🛡️", false), mime: "image/png", animated: false, created_by: kotti, created_at_ms: now - 86400000 * 2 },
+    { id: "ce-5", space_id: "sp-rust", name: "quic_bolt", blob_hash: mkEmojiSvg("#6366f1", "#a855f7", "⚡", true), mime: "image/webp", animated: true, created_by: fynn, created_at_ms: now - 86400000 * 2 },
+    { id: "ce-6", space_id: "sp-rust", name: "blake_ok", blob_hash: mkEmojiSvg("#0ea5e9", "#22d3ee", "🔷", false), mime: "image/png", animated: false, created_by: me, created_at_ms: now - 86400000 },
+  ];
+
+  const custom_stickers: CustomSticker[] = [
+    { id: "cs-1", space_id: "sp-hq", name: "Ship It", description: "Deploy serverless builds", tags: "ship,rocket", blob_hash: mkEmojiSvg("#5865f2", "#eb459e", "🚀", true), mime: "image/gif", animated: true, created_by: me, created_at_ms: now - 86400000 * 3 },
+    { id: "cs-2", space_id: "sp-hq", name: "Big Brain", description: "CRDT HLC convergence", tags: "brain,crdt", blob_hash: mkEmojiSvg("#22c55e", "#06b6d4", "🧠", false), mime: "image/png", animated: false, created_by: fynn, created_at_ms: now - 86400000 * 2 },
+    { id: "cs-3", space_id: "sp-rust", name: "Ferris Vibe", description: "Fearless concurrency", tags: "rust,crab", blob_hash: mkEmojiSvg("#f97316", "#facc15", "🦀", true), mime: "image/webp", animated: true, created_by: kotti, created_at_ms: now - 86400000 * 2 },
+    { id: "cs-4", space_id: "sp-rust", name: "Zero Lag", description: "4K60 SIMD frames", tags: "stream,4k", blob_hash: mkEmojiSvg("#8b5cf6", "#ec4899", "📺", false), mime: "image/png", animated: false, created_by: me, created_at_ms: now - 86400000 },
+  ];
+
   return {
     bootstrap: {
       user_id: me,
@@ -727,6 +786,9 @@ function buildBrowserPreviewState(): {
         },
       ],
       profiles,
+      custom_emojis,
+      custom_stickers,
+      active_transfers: [],
     },
     snapshots,
   };
@@ -761,7 +823,8 @@ export async function apiSendMessage(
   spaceId: string,
   channelId: string,
   content: string,
-  replyTo: string | null
+  replyTo: string | null,
+  attachments?: AttachmentRef[]
 ): Promise<ChatMessage> {
   if (isTauri()) {
     return invoke<ChatMessage>("send_message_local", {
@@ -769,6 +832,7 @@ export async function apiSendMessage(
       channelId,
       content,
       replyTo,
+      attachments: attachments ?? null,
     });
   }
   const store = getPreviewStore();
@@ -779,7 +843,7 @@ export async function apiSendMessage(
     author_id: store.bootstrap.user_id,
     content: content.trim(),
     reply_to: replyTo,
-    attachments: [],
+    attachments: attachments ?? [],
     reactions: {},
     super_reactions: {},
     pinned: false,
@@ -847,6 +911,7 @@ export async function apiCreateSpace(
     description: description.trim(),
     icon_blob: null,
     banner_blob: null,
+    splash_blob: null,
     vanity_slug: slug,
     owner_id: store.bootstrap.user_id,
     is_dm: false,
@@ -889,7 +954,10 @@ export async function apiUpdateSpace(
   spaceId: string,
   name: string,
   description: string,
-  vanitySlug: string | null
+  vanitySlug: string | null,
+  iconBlob?: string | null,
+  bannerBlob?: string | null,
+  splashBlob?: string | null
 ): Promise<Space> {
   if (isTauri()) {
     return invoke<Space>("update_space", {
@@ -897,8 +965,9 @@ export async function apiUpdateSpace(
       name,
       description,
       vanitySlug,
-      iconBlob: null,
-      bannerBlob: null,
+      iconBlob: iconBlob === undefined ? null : iconBlob,
+      bannerBlob: bannerBlob === undefined ? null : bannerBlob,
+      splashBlob: splashBlob === undefined ? null : splashBlob,
     });
   }
   const store = getPreviewStore();
@@ -907,6 +976,9 @@ export async function apiUpdateSpace(
   sp.name = name.trim();
   sp.description = description.trim();
   sp.vanity_slug = vanitySlug?.trim().toLowerCase().replace(/\s+/g, "-") || null;
+  if (iconBlob !== undefined) sp.icon_blob = iconBlob === "" ? null : iconBlob;
+  if (bannerBlob !== undefined) sp.banner_blob = bannerBlob === "" ? null : bannerBlob;
+  if (splashBlob !== undefined) sp.splash_blob = splashBlob === "" ? null : splashBlob;
   return structuredClone(sp);
 }
 
@@ -1321,6 +1393,7 @@ export async function apiAddFriendByTicket(rawTicket: string): Promise<Space> {
     description: "End-to-end encrypted direct message",
     icon_blob: null,
     banner_blob: null,
+    splash_blob: null,
     vanity_slug: null,
     owner_id: store.bootstrap.user_id,
     is_dm: true,
@@ -1360,6 +1433,7 @@ export async function apiStartDmWithUser(targetUserId: string): Promise<Space> {
     description: "End-to-end encrypted direct message",
     icon_blob: null,
     banner_blob: null,
+    splash_blob: null,
     vanity_slug: null,
     owner_id: store.bootstrap.user_id,
     is_dm: true,
@@ -1394,6 +1468,7 @@ export async function apiCreateGroupDm(name: string, memberUserIds: string[]): P
     description: "Encrypted Group DM",
     icon_blob: null,
     banner_blob: null,
+    splash_blob: null,
     vanity_slug: null,
     owner_id: store.bootstrap.user_id,
     is_dm: true,
@@ -1475,6 +1550,224 @@ export async function apiSyncNow(): Promise<void> {
   if (isTauri()) return invoke("sync_now");
 }
 
+// =============================================================================
+// Phase 4: Zero-RAM File Ingestion, Resumable Chunked Downloads & Expressions
+// =============================================================================
+
+export async function apiPickFiles(
+  multiple: boolean,
+  filterKind?: "image" | "all"
+): Promise<StagedAttachment[]> {
+  if (isTauri()) {
+    return invoke<StagedAttachment[]>("pick_files_for_upload", {
+      multiple,
+      filterKind: filterKind === "image" ? "image" : null,
+    });
+  }
+  // Browser preview fallback using a transient file input (never persists to localStorage).
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = multiple;
+    if (filterKind === "image") input.accept = "image/png,image/gif,image/webp,image/jpeg,image/apng";
+    input.onchange = async () => {
+      const files = Array.from(input.files ?? []);
+      const out: StagedAttachment[] = [];
+      for (const f of files) {
+        const dataUrl = await new Promise<string>((res) => {
+          const reader = new FileReader();
+          reader.onload = () => res(String(reader.result || ""));
+          reader.onerror = () => res("");
+          reader.readAsDataURL(f);
+        });
+        out.push({
+          hash: dataUrl || `preview-${Date.now()}-${f.name}`,
+          filename: f.name,
+          mime: f.type || "application/octet-stream",
+          size_bytes: f.size,
+          animated: f.type === "image/gif",
+          previewDataUrl: f.type.startsWith("image/") ? dataUrl : undefined,
+        });
+      }
+      resolve(out);
+    };
+    input.oncancel = () => resolve([]);
+    input.click();
+  });
+}
+
+export async function apiIngestFilePaths(paths: string[]): Promise<StagedAttachment[]> {
+  if (isTauri()) return invoke<StagedAttachment[]>("ingest_file_paths", { paths });
+  return [];
+}
+
+export async function apiSaveRemixImage(
+  base64Data: string,
+  filename: string
+): Promise<StagedAttachment> {
+  if (isTauri()) {
+    return invoke<StagedAttachment>("save_remix_image", { base64Data, filename });
+  }
+  const approxSize = Math.round((base64Data.length * 3) / 4);
+  return {
+    hash: base64Data,
+    filename: filename || "remix.png",
+    mime: base64Data.startsWith("data:image/webp") ? "image/webp" : "image/png",
+    size_bytes: approxSize,
+    animated: false,
+    previewDataUrl: base64Data,
+  };
+}
+
+export async function apiSaveBlobAs(
+  hash: string,
+  suggestedFilename: string
+): Promise<string | null> {
+  if (isTauri()) {
+    return invoke<string | null>("save_blob_as", { hash, suggestedFilename });
+  }
+  if (hash.startsWith("data:") || hash.startsWith("http")) {
+    const a = document.createElement("a");
+    a.href = hash;
+    a.download = suggestedFilename;
+    a.click();
+    return suggestedFilename;
+  }
+  return null;
+}
+
+export async function apiOpenBlobInSystem(hash: string, filename: string): Promise<void> {
+  if (isTauri()) return invoke("open_blob_in_system", { hash, filename });
+}
+
+export async function apiCheckBlobsLocal(hashes: string[]): Promise<Record<string, boolean>> {
+  if (isTauri()) return invoke<Record<string, boolean>>("check_blobs_local", { hashes });
+  const map: Record<string, boolean> = {};
+  for (const h of hashes) {
+    map[h] = h.startsWith("data:") || h.startsWith("http");
+  }
+  return map;
+}
+
+export async function apiStartBlobDownload(
+  spaceId: string,
+  hash: string,
+  filename: string,
+  expectedSize?: number | null
+): Promise<void> {
+  if (isTauri()) {
+    return invoke("start_blob_download", {
+      spaceId,
+      hash,
+      filename,
+      expectedSize: expectedSize ?? null,
+    });
+  }
+}
+
+export async function apiPauseBlobDownload(hash: string): Promise<void> {
+  if (isTauri()) return invoke("pause_blob_download", { hash });
+}
+
+export async function apiCancelBlobDownload(hash: string): Promise<void> {
+  if (isTauri()) return invoke("cancel_blob_download", { hash });
+}
+
+export async function apiUpsertCustomEmoji(
+  spaceId: string,
+  emojiId: string | null,
+  name: string,
+  blobHash: string,
+  mime: string,
+  animated: boolean
+): Promise<CustomEmoji> {
+  if (isTauri()) {
+    return invoke<CustomEmoji>("upsert_custom_emoji", {
+      spaceId,
+      emojiId,
+      name,
+      blobHash,
+      mime,
+      animated,
+    });
+  }
+  const store = getPreviewStore();
+  const list = (store.bootstrap.custom_emojis ??= []);
+  const cleanName = name.trim().replace(/^:+|:+$/g, "").toLowerCase().replace(/[^a-z0-9_]/g, "_");
+  const existingIdx = emojiId ? list.findIndex((e) => e.id === emojiId) : -1;
+  const item: CustomEmoji = {
+    id: emojiId || `ce-${Date.now()}`,
+    space_id: spaceId,
+    name: cleanName || "emoji",
+    blob_hash: blobHash,
+    mime,
+    animated,
+    created_by: store.bootstrap.user_id,
+    created_at_ms: Date.now(),
+  };
+  if (existingIdx >= 0) list[existingIdx] = item;
+  else list.push(item);
+  return structuredClone(item);
+}
+
+export async function apiDeleteCustomEmoji(spaceId: string, emojiId: string): Promise<void> {
+  if (isTauri()) return invoke("delete_custom_emoji", { spaceId, emojiId });
+  const store = getPreviewStore();
+  store.bootstrap.custom_emojis = (store.bootstrap.custom_emojis ?? []).filter(
+    (e) => e.id !== emojiId
+  );
+}
+
+export async function apiUpsertCustomSticker(
+  spaceId: string,
+  stickerId: string | null,
+  name: string,
+  description: string,
+  tags: string,
+  blobHash: string,
+  mime: string,
+  animated: boolean
+): Promise<CustomSticker> {
+  if (isTauri()) {
+    return invoke<CustomSticker>("upsert_custom_sticker", {
+      spaceId,
+      stickerId,
+      name,
+      description,
+      tags,
+      blobHash,
+      mime,
+      animated,
+    });
+  }
+  const store = getPreviewStore();
+  const list = (store.bootstrap.custom_stickers ??= []);
+  const existingIdx = stickerId ? list.findIndex((s) => s.id === stickerId) : -1;
+  const item: CustomSticker = {
+    id: stickerId || `cs-${Date.now()}`,
+    space_id: spaceId,
+    name: name.trim(),
+    description: description.trim(),
+    tags: tags.trim(),
+    blob_hash: blobHash,
+    mime,
+    animated,
+    created_by: store.bootstrap.user_id,
+    created_at_ms: Date.now(),
+  };
+  if (existingIdx >= 0) list[existingIdx] = item;
+  else list.push(item);
+  return structuredClone(item);
+}
+
+export async function apiDeleteCustomSticker(spaceId: string, stickerId: string): Promise<void> {
+  if (isTauri()) return invoke("delete_custom_sticker", { spaceId, stickerId });
+  const store = getPreviewStore();
+  store.bootstrap.custom_stickers = (store.bootstrap.custom_stickers ?? []).filter(
+    (s) => s.id !== stickerId
+  );
+}
+
 export interface BackendEventHandlers {
   onNodeOnline?: (payload: { endpoint_id: string; relay_url: string | null }) => void;
   onSpaceSynced?: (payload: SpaceSyncedPayload) => void;
@@ -1482,6 +1775,10 @@ export interface BackendEventHandlers {
   onTyping?: (payload: TypingEventPayload) => void;
   onPresence?: (payload: PresenceEventPayload) => void;
   onPeerError?: (payload: { context: string; error: string }) => void;
+  onBlobFetched?: (payload: { hash: string }) => void;
+  onBlobProgress?: (payload: BlobProgressEvent) => void;
+  onFilesDropped?: (paths: string[]) => void;
+  onFilesDragHover?: (hovering: boolean) => void;
 }
 
 export function subscribeToBackendEvents(handlers: BackendEventHandlers): () => void {
@@ -1504,6 +1801,18 @@ export function subscribeToBackendEvents(handlers: BackendEventHandlers): () => 
   }
   if (handlers.onPeerError) {
     listeners.push(listen("chudcord://peer-error", (e) => handlers.onPeerError?.(e.payload as { context: string; error: string })));
+  }
+  if (handlers.onBlobFetched) {
+    listeners.push(listen("chudcord://blob-fetched", (e) => handlers.onBlobFetched?.(e.payload as { hash: string })));
+  }
+  if (handlers.onBlobProgress) {
+    listeners.push(listen("chudcord://blob-progress", (e) => handlers.onBlobProgress?.(e.payload as BlobProgressEvent)));
+  }
+  if (handlers.onFilesDropped) {
+    listeners.push(listen("chudcord://files-dropped", (e) => handlers.onFilesDropped?.(e.payload as string[])));
+  }
+  if (handlers.onFilesDragHover) {
+    listeners.push(listen("chudcord://files-drag-hover", (e) => handlers.onFilesDragHover?.(e.payload as boolean)));
   }
   return () => {
     for (const p of listeners) {
