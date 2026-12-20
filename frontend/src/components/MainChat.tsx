@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -42,6 +42,7 @@ import { displayNameClass } from "../lib/customization";
 import { EASE_FLUID, TRANSITION_EXIT } from "../lib/motion";
 import { Avatar } from "./Avatar";
 import { ExpressionPicker } from "./ExpressionPicker";
+import { ClipPlayer } from "./Phase5Modals";
 import {
   PERMISSIONS,
   hasPermission,
@@ -320,6 +321,19 @@ export const MainChat: React.FC<MainChatProps> = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastTypingSentRef = useRef<number>(0);
   const localProfile = profiles[localUserId];
+
+  // Phase 4 QA fix (a): allow Escape to close Image Preview lightbox cleanly
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setLightbox(null);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [lightbox]);
   const canManageMessages = hasPermission(myPermissions, PERMISSIONS.MANAGE_MESSAGES);
   const canCreateThreads = hasPermission(myPermissions, PERMISSIONS.CREATE_THREADS);
   const canSendMessages = hasPermission(myPermissions, PERMISSIONS.SEND_MESSAGES);
@@ -979,6 +993,13 @@ export const MainChat: React.FC<MainChatProps> = ({
                               }
 
                               if (isVideo && isLocal && src) {
+                                if (att.mime === "video/x-msvideo" || att.filename.toLowerCase().endsWith(".avi")) {
+                                  return (
+                                    <div key={att.hash} className="attachment-media-wrap">
+                                      <ClipPlayer src={src} filename={att.filename} hash={att.hash} compact />
+                                    </div>
+                                  );
+                                }
                                 return (
                                   <div key={att.hash} className="attachment-media-wrap">
                                     <video src={src} controls preload="metadata" className="attachment-video" />

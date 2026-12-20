@@ -390,6 +390,8 @@ pub fn sniff_mime(bytes: &[u8]) -> &'static str {
         "audio/mpeg"
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         "audio/wav"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
+        "video/x-msvideo"
     } else if bytes.starts_with(b"fLaC") {
         "audio/flac"
     } else if bytes.starts_with(b"%PDF-") {

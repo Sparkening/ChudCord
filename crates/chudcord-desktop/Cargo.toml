@@ -23,6 +23,7 @@ chudcord-core.workspace = true
 chudcord-media.workspace = true
 chudcord-net.workspace = true
 chudcord-storage.workspace = true
+image.workspace = true
 iroh.workspace = true
 rfd.workspace = true
 serde.workspace = true

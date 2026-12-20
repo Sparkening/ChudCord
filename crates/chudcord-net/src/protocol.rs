@@ -19,6 +19,8 @@ pub struct VoiceParticipantState {
     pub muted: bool,
     pub deafened: bool,
     pub sharing_screen: bool,
+    #[serde(default)]
+    pub camera_on: bool,
     pub stream_title: Option<String>,
     pub peer_hint: PeerHint,
 }
@@ -113,6 +115,20 @@ pub enum WireRequest {
         space_id: SpaceId,
         broadcaster: UserId,
         hop_count: u8,
+        #[serde(default)]
+        is_webcam: bool,
+    },
+    /// Broadcast a global soundboard clip or personalized entrance sound trigger to voice peers.
+    SoundboardPlayed {
+        space_id: SpaceId,
+        channel_id: ChannelId,
+        user_id: UserId,
+        clip_id: String,
+        clip_name: String,
+        emoji: String,
+        blob_hash: Option<BlobHash>,
+        volume_pct: u16,
+        is_entrance: bool,
     },
     /// Encrypted stereo Opus screen-share audio frame.
     StreamAudioFrame {

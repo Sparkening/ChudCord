@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Check,
@@ -31,13 +31,28 @@ import {
   profileEffectClass,
   profileFrameClass,
 } from "../lib/customization";
-import { apiPickFiles, blobUrl } from "../lib/bridge";
+import {
+  apiListAudioDevices,
+  apiListCameras,
+  apiPickFiles,
+  apiPlaySoundboardClip,
+  apiSetMicTest,
+  apiSetVideoBackground,
+  apiStartCamera,
+  apiStopCamera,
+  blobUrl,
+  isTauri,
+} from "../lib/bridge";
 import { EASE_FLUID, SPRING_GLIDE, SPRING_POP, TRANSITION_EXIT } from "../lib/motion";
 import { Avatar } from "./Avatar";
+import { VideoCanvas } from "./VideoCanvas";
 import type {
   AppConfig,
+  AudioDevicesList,
   BaseThemeId,
+  CameraDeviceInfo,
   ColorThemeId,
+  SoundboardClip,
   Space,
   SpaceMemberProfile,
   ThemeId,
@@ -87,6 +102,8 @@ interface SettingsModalProps {
   profile: UserProfile;
   config: AppConfig;
   spaces: Space[];
+  soundboardClips?: SoundboardClip[];
+  micLevelDb?: number;
   blobRevisions?: Record<string, number>;
   activeTheme: ThemeId;
   compactMode: boolean;
@@ -106,6 +123,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   profile,
   config,
   spaces,
+  soundboardClips = [],
+  micLevelDb = -90,
   blobRevisions,
   activeTheme,
   compactMode,
@@ -126,8 +145,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [embedsOn, setEmbedsOn] = useState(true);
   const [reactionsOn, setReactionsOn] = useState(true);
   const [splitThreads, setSplitThreads] = useState(true);
+  const [audioDevices, setAudioDevices] = useState<AudioDevicesList>({ inputs: [], outputs: [] });
+  const [cameras, setCameras] = useState<CameraDeviceInfo[]>([]);
+  const [micTesting, setMicTesting] = useState(false);
+  const [camPreviewOn, setCamPreviewOn] = useState(false);
+  const [camError, setCamError] = useState<string | null>(null);
+  const [entranceScope, setEntranceScope] = useState<string>("global");
+  const [simMicDb, setSimMicDb] = useState<number>(-64);
 
   const guilds = spaces.filter((s) => !s.is_dm);
+
+  useEffect(() => {
+    if (tab !== "voice") {
+      if (micTesting) {
+        setMicTesting(false);
+        void apiSetMicTest(false);
+      }
+      if (camPreviewOn) {
+        setCamPreviewOn(false);
+        void apiStopCamera();
+      }
+      return;
+    }
+    void apiListAudioDevices().then(setAudioDevices);
+    void apiListCameras().then(setCameras);
+  }, [tab]);
+
+  useEffect(() => {
+    return () => {
+      void apiSetMicTest(false);
+    };
+  }, []);
+
+  // Gentle animated mic meter preview when testing inside !isTauri() browser preview
+  useEffect(() => {
+    if (!micTesting || isTauri()) return;
+    const id = window.setInterval(() => {
+      setSimMicDb(-56 + Math.random() * 44);
+    }, 90);
+    return () => window.clearInterval(id);
+  }, [micTesting]);
+
+  const displayedMicDb = isTauri() ? micLevelDb : micTesting ? simMicDb : -90;
+  const meterPct = Math.max(0, Math.min(100, ((displayedMicDb + 75) / 75) * 100));
+  const vadPct = Math.max(0, Math.min(100, ((config.audio.vad_threshold_db + 75) / 75) * 100));
 
   const toggleGame = async (name: string) => {
     const next: AppConfig = {
@@ -888,7 +949,156 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <>
                     <h2 style={{ margin: 0, fontSize: 18 }}>Voice & Video</h2>
                     <div className="pe-widget-card">
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <div className="voice-device-grid">
+                        <label className="p3-field">
+                          <span className="section-kicker">Input Device</span>
+                          <select
+                            className="field-input"
+                            value={config.audio.input_device ?? ""}
+                            onChange={(e) =>
+                              void onSaveConfig({
+                                ...config,
+                                audio: { ...config.audio, input_device: e.target.value || null },
+                              })
+                            }
+                          >
+                            <option value="">System Default</option>
+                            {audioDevices.inputs.map((d) => (
+                              <option key={d.id} value={d.name}>{d.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="p3-field">
+                          <span className="section-kicker">Output Device</span>
+                          <select
+                            className="field-input"
+                            value={config.audio.output_device ?? ""}
+                            onChange={(e) =>
+                              void onSaveConfig({
+                                ...config,
+                                audio: { ...config.audio, output_device: e.target.value || null },
+                              })
+                            }
+                          >
+                            <option value="">System Default</option>
+                            {audioDevices.outputs.map((d) => (
+                              <option key={d.id} value={d.name}>{d.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+
+                      <div className="voice-device-grid" style={{ marginTop: 10 }}>
+                        <label className="p3-field">
+                          <span className="section-kicker">Input Volume — {Math.round(config.audio.input_volume * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={2}
+                            step={0.05}
+                            value={config.audio.input_volume}
+                            onChange={(e) =>
+                              void onSaveConfig({
+                                ...config,
+                                audio: { ...config.audio, input_volume: Number(e.target.value) },
+                              })
+                            }
+                            style={{ accentColor: "var(--brand)" }}
+                          />
+                        </label>
+                        <label className="p3-field">
+                          <span className="section-kicker">Output Volume — {Math.round(config.audio.output_volume * 100)}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={2}
+                            step={0.05}
+                            value={config.audio.output_volume}
+                            onChange={(e) =>
+                              void onSaveConfig({
+                                ...config,
+                                audio: { ...config.audio, output_volume: Number(e.target.value) },
+                              })
+                            }
+                            style={{ accentColor: "var(--brand)" }}
+                          />
+                        </label>
+                      </div>
+
+                      <div style={{ marginTop: 12 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                          <span className="section-kicker">Mic Test & Input Sensitivity ({config.audio.vad_threshold_db} dB)</span>
+                          <button
+                            className={micTesting ? "btn-danger" : "btn-brand"}
+                            style={{ padding: "5px 12px", fontSize: 12 }}
+                            onClick={() => {
+                              const next = !micTesting;
+                              setMicTesting(next);
+                              void apiSetMicTest(next);
+                            }}
+                          >
+                            {micTesting ? "Stop Testing" : "Let's Check"}
+                          </button>
+                        </div>
+                        <div className="mic-meter-track">
+                          <div
+                            className={`mic-meter-fill${displayedMicDb >= config.audio.vad_threshold_db ? " active" : ""}`}
+                            style={{ width: `${meterPct}%` }}
+                          />
+                          <div className="mic-meter-thresh" style={{ left: `${vadPct}%` }} />
+                        </div>
+                        <input
+                          type="range"
+                          min={-75}
+                          max={0}
+                          step={1}
+                          value={config.audio.vad_threshold_db}
+                          onChange={(e) =>
+                            void onSaveConfig({
+                              ...config,
+                              audio: { ...config.audio, vad_threshold_db: Number(e.target.value) },
+                            })
+                          }
+                          style={{ width: "100%", marginTop: 6, accentColor: "var(--brand)" }}
+                        />
+                      </div>
+
+                      <div className="settings-row">
+                        <div>
+                          <div style={{ fontWeight: 600 }}>Input Mode</div>
+                          <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+                            Switch between automatic Voice Activity and Push to Talk ({config.keybinds?.push_to_talk ?? "Mouse4"})
+                          </div>
+                        </div>
+                        <div className="ss-pill-group">
+                          <button
+                            type="button"
+                            className={`ss-pill${!config.audio.push_to_talk ? " active" : ""}`}
+                            onClick={() =>
+                              void onSaveConfig({
+                                ...config,
+                                audio: { ...config.audio, push_to_talk: false },
+                              })
+                            }
+                          >
+                            Voice Activity
+                          </button>
+                          <button
+                            type="button"
+                            className={`ss-pill${config.audio.push_to_talk ? " active" : ""}`}
+                            onClick={() =>
+                              void onSaveConfig({
+                                ...config,
+                                audio: { ...config.audio, push_to_talk: true },
+                              })
+                            }
+                          >
+                            Push to Talk
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 10 }}>
                         <strong>Opus Voice Bitrate</strong>
                         <span className="voice-bitrate-tag">{config.audio.opus_bitrate_kbps} kbps Stereo</span>
                       </div>
@@ -906,39 +1116,80 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }
                         style={{ width: "100%", accentColor: "var(--brand)" }}
                       />
+
                       <div className="settings-row">
                         <div>
                           <div style={{ fontWeight: 600 }}>Personalized Entrance Sound</div>
-                          <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>Plays automatically when you join a voice channel</div>
+                          <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+                            Auto-plays when you join voice (global or per-server override)
+                          </div>
                         </div>
-                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                           <select
                             className="field-input"
-                            style={{ width: 150 }}
-                            value={config.audio.entrance_sound ?? "none"}
-                            onChange={(e) =>
-                              void onSaveConfig({
-                                ...config,
-                                audio: {
-                                  ...config.audio,
-                                  entrance_sound: e.target.value === "none" ? null : e.target.value,
-                                },
-                              })
+                            style={{ width: 130 }}
+                            value={entranceScope}
+                            onChange={(e) => setEntranceScope(e.target.value)}
+                          >
+                            <option value="global">Global</option>
+                            {guilds.map((g) => (
+                              <option key={g.id} value={g.id}>{g.name}</option>
+                            ))}
+                          </select>
+                          <select
+                            className="field-input"
+                            style={{ width: 145 }}
+                            value={
+                              entranceScope === "global"
+                                ? config.audio.entrance_sound ?? "none"
+                                : config.audio.server_entrance_sounds?.[entranceScope] ?? "none"
                             }
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (entranceScope === "global") {
+                                void onSaveConfig({
+                                  ...config,
+                                  audio: { ...config.audio, entrance_sound: val === "none" ? null : val },
+                                });
+                              } else {
+                                const nextMap = { ...(config.audio.server_entrance_sounds ?? {}) };
+                                if (val === "none") delete nextMap[entranceScope];
+                                else nextMap[entranceScope] = val;
+                                void onSaveConfig({
+                                  ...config,
+                                  audio: { ...config.audio, server_entrance_sounds: nextMap },
+                                });
+                              }
+                            }}
                           >
                             {ENTRANCE_SOUNDS.map((s) => (
                               <option key={s.id} value={s.id}>{s.label}</option>
+                            ))}
+                            {soundboardClips.map((sc) => (
+                              <option key={sc.id} value={sc.id}>
+                                {sc.emoji} {sc.name}
+                              </option>
                             ))}
                           </select>
                           <button
                             className="btn-secondary"
                             style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "7px 10px" }}
-                            onClick={() => onToast(`Previewing entrance sound: ${config.audio.entrance_sound ?? "none"}`)}
+                            onClick={() => {
+                              const activeSound =
+                                entranceScope === "global"
+                                  ? config.audio.entrance_sound ?? "chime"
+                                  : config.audio.server_entrance_sounds?.[entranceScope] ??
+                                    config.audio.entrance_sound ??
+                                    "chime";
+                              void apiPlaySoundboardClip(activeSound, true, true);
+                              onToast(`Previewing entrance sound`);
+                            }}
                           >
                             <Play size={13} /> Test
                           </button>
                         </div>
                       </div>
+
                       <div className="settings-row">
                         <div>
                           <div style={{ fontWeight: 600 }}>RNNoise Suppression</div>
@@ -954,6 +1205,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           }
                         />
                       </div>
+
                       <div className="settings-row" style={{ borderBottom: "none" }}>
                         <div>
                           <div style={{ fontWeight: 600 }}>Screen Share Capture Preset</div>
@@ -961,7 +1213,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                         <select
                           className="field-input"
-                          style={{ width: 170 }}
+                          style={{ width: 175 }}
                           value={`${config.video.preferred_height}p${config.video.preferred_fps}`}
                           onChange={(e) => {
                             const [h, f] = e.target.value.split("p").map(Number);
@@ -972,6 +1224,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           }}
                         >
                           <option value="2160p60">4K / Source · 60 FPS</option>
+                          <option value="1440p60">1440p · 60 FPS</option>
                           <option value="1080p60">1080p · 60 FPS</option>
                           <option value="1080p30">1080p · 30 FPS</option>
                           <option value="720p60">720p · 60 FPS</option>
@@ -980,11 +1233,70 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
 
                     <div className="pe-widget-card">
-                      <div style={{ fontWeight: 700, fontSize: 15 }}>Custom Video Background</div>
-                      <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
-                        Apply blur, studio presets, or upload a custom image for webcam calls.
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 10 }}>
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 15 }}>Camera & Custom Video Background</div>
+                          <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+                            Apply blur, studio presets, or upload a custom image stored locally in BlobStore.
+                          </div>
+                        </div>
+                        <button
+                          className={camPreviewOn ? "btn-danger" : "btn-secondary"}
+                          style={{ padding: "6px 12px", fontSize: 12 }}
+                          onClick={async () => {
+                            if (camPreviewOn) {
+                              setCamPreviewOn(false);
+                              await apiStopCamera();
+                              return;
+                            }
+                            setCamError(null);
+                            try {
+                              await apiStartCamera(config.video.preferred_camera_index ?? 0, true);
+                              setCamPreviewOn(true);
+                            } catch (e) {
+                              setCamError(String(e));
+                            }
+                          }}
+                        >
+                          {camPreviewOn ? "Stop Preview" : "Test Video"}
+                        </button>
                       </div>
-                      <div className="video-bg-grid">
+
+                      <div className="voice-device-grid" style={{ marginBottom: 10 }}>
+                        <label className="p3-field">
+                          <span className="section-kicker">Camera Device</span>
+                          <select
+                            className="field-input"
+                            value={config.video.preferred_camera_index ?? 0}
+                            onChange={(e) =>
+                              void onSaveConfig({
+                                ...config,
+                                video: { ...config.video, preferred_camera_index: Number(e.target.value) },
+                              })
+                            }
+                          >
+                            {cameras.length === 0 && <option value={0}>No Camera Detected</option>}
+                            {cameras.map((c) => (
+                              <option key={c.index} value={c.index}>{c.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+
+                      {camError && (
+                        <div className="voice-warning-banner" style={{ marginBottom: 10 }}>{camError}</div>
+                      )}
+
+                      <div className="webcam-preview-box">
+                        <VideoCanvas
+                          streamKey="local:camera"
+                          label={camPreviewOn ? "Live Camera Preview" : "Click Test Video to preview your camera"}
+                          mode="webcam"
+                          bgMode={config.video.video_background || "none"}
+                        />
+                      </div>
+
+                      <div className="video-bg-grid" style={{ marginTop: 10 }}>
                         {VIDEO_BACKGROUNDS.map((bg) => {
                           const active = (config.video.video_background || "none") === bg.id;
                           return (
@@ -992,14 +1304,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               key={bg.id}
                               className={`video-bg-tile${active ? " active" : ""}`}
                               style={{ background: bg.style }}
-                              onClick={() => {
-                                void onSaveConfig({
-                                  ...config,
-                                  video: { ...config.video, video_background: bg.id },
-                                });
+                              onClick={async () => {
                                 if (bg.id === "custom") {
-                                  onToast("Custom image upload connects to BlobStore in Phase 5!");
+                                  const picked = await apiPickFiles(false, "image");
+                                  if (picked[0]) {
+                                    const saved = await apiSetVideoBackground("custom", picked[0].hash);
+                                    await onSaveConfig(saved);
+                                    onToast(`Custom video background applied: ${picked[0].filename}`);
+                                  }
+                                  return;
                                 }
+                                const saved = await apiSetVideoBackground(bg.id, null);
+                                await onSaveConfig(saved);
                               }}
                             >
                               {bg.id === "custom" && <Upload size={14} />}
@@ -1035,7 +1351,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <div className="settings-row" style={{ borderBottom: "none" }}>
                         <div>
                           <div style={{ fontWeight: 600 }}>Rolling Buffer Length</div>
-                          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>Capture hotkey: Alt+C</div>
+                          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>Capture hotkey: {config.keybinds?.save_clip ?? "Alt+C"}</div>
                         </div>
                         <select
                           className="field-input"
@@ -1048,9 +1364,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             })
                           }
                         >
+                          <option value={15}>15 seconds</option>
                           <option value={30}>30 seconds</option>
                           <option value={60}>60 seconds</option>
-                          <option value={120}>2 minutes</option>
                         </select>
                       </div>
                     </div>

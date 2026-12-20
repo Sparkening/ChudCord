@@ -22,6 +22,7 @@ use zune_jpeg::{
     JpegDecoder,
 };
 
+use crate::clips::ClipBuffer;
 use crate::{
     CaptureSourceInfo, DecodedVideoFrame, EncodedVideoTile, MediaError, MediaResult,
     ScreenCaptureBackend, StreamAudioPacket, VideoPacket, VideoPreset,
@@ -30,6 +31,16 @@ use crate::{
 const TILE_W: usize = 128;
 const TILE_H: usize = 64;
 const KEYFRAME_STRIPS: usize = 8;
+
+/// Clean codec abstraction trait so hardware encoders (MF H.264/AV1) can plug in later.
+pub trait VideoFrameCodec: Send + Sync {
+    fn codec_name(&self) -> &'static str;
+    fn encode_rgba(
+        &mut self,
+        rgba: &[u8],
+        force_keyframe: bool,
+    ) -> Option<(bool, Vec<EncodedVideoTile>, u64, f32, u32)>;
+}
 
 #[derive(Debug, Clone)]
 pub struct CapturedThumbnail {
@@ -57,6 +68,7 @@ pub struct ScreenShareEngine {
     force_keyframe: Arc<AtomicBool>,
     worker_stop: Mutex<Option<Arc<AtomicBool>>>,
     latest_local_preview: Arc<Mutex<Option<DecodedVideoFrame>>>,
+    clip_buffer: Arc<Mutex<Option<Arc<ClipBuffer>>>>,
 }
 
 impl Default for ScreenShareEngine {
@@ -72,7 +84,27 @@ impl ScreenShareEngine {
             force_keyframe: Arc::new(AtomicBool::new(false)),
             worker_stop: Mutex::new(None),
             latest_local_preview: Arc::new(Mutex::new(None)),
+            clip_buffer: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn attach_clip_buffer(&self, buf: Option<Arc<ClipBuffer>>) {
+        if let Ok(mut g) = self.clip_buffer.lock() {
+            *g = buf;
+        }
+    }
+
+    pub fn capture_source_jpeg_thumbnails() -> Vec<(CaptureSourceInfo, Vec<u8>)> {
+        Self::list_sources_with_thumbnails()
+            .into_iter()
+            .map(|t| {
+                let mut jpg = Vec::with_capacity((t.width * t.height / 4) as usize);
+                let mut enc = JpegEncoder::new(&mut jpg, 78);
+                enc.set_sampling_factor(SamplingFactor::R_4_2_0);
+                let _ = enc.encode(&t.rgba, t.width as u16, t.height as u16, JpegInColor::Rgba);
+                (t.info, jpg)
+            })
+            .collect()
     }
 
     pub fn is_sharing(&self) -> bool {
@@ -245,17 +277,17 @@ impl ScreenShareEngine {
         let running = self.running.clone();
         let force_kf = self.force_keyframe.clone();
         let preview_slot = self.latest_local_preview.clone();
+        let clip_buf = self.clip_buffer.clone();
 
         std::thread::Builder::new()
-            .name("chudcord-screen-share-60fps".into())
+            .name("chudcord-screen-share-4k60".into())
             .spawn(move || {
-                let target_h = ((preset.height.min(1080) / 16) * 16).max(368);
-                let target_w = ((preset.width.min(1920) / 16) * 16).max(640);
+                let target_h = ((preset.height.min(2160) / 16) * 16).max(368);
+                let target_w = ((preset.width.min(3840) / 16) * 16).max(640);
                 let fps_target = preset.fps.clamp(15, 60);
 
                 let mut encoder = TileDeltaEncoder::new(target_w, target_h, fps_target, preset.bitrate_kbps);
                 let mut resizer = Resizer::new();
-                // Downscaled local preview resizer (960×540) so broadcaster's own preview uses 4x less GPU bandwidth!
                 let prev_w = 960.min(target_w);
                 let prev_h = 540.min(target_h);
 
@@ -273,6 +305,7 @@ impl ScreenShareEngine {
                         &stop_flag,
                         &force_kf,
                         &preview_slot,
+                        &clip_buf,
                         &mut encoder,
                         &mut resizer,
                         &*on_packet,
@@ -292,6 +325,7 @@ impl ScreenShareEngine {
                             &stop_flag,
                             &force_kf,
                             &preview_slot,
+                            &clip_buf,
                             &mut encoder,
                             &mut resizer,
                             &*on_packet,
@@ -311,6 +345,7 @@ impl ScreenShareEngine {
                         &stop_flag,
                         &force_kf,
                         &preview_slot,
+                        &clip_buf,
                         &mut encoder,
                         &mut resizer,
                         &*on_packet,
@@ -371,6 +406,7 @@ fn run_monitor_dxgi_loop(
     stop_flag: &AtomicBool,
     force_kf: &AtomicBool,
     preview_slot: &Mutex<Option<DecodedVideoFrame>>,
+    clip_buf: &Mutex<Option<Arc<ClipBuffer>>>,
     encoder: &mut TileDeltaEncoder,
     resizer: &mut Resizer,
     on_packet: &(dyn Fn(StreamOutboundPacket) + Send + Sync),
@@ -415,6 +451,7 @@ fn run_monitor_dxgi_loop(
             space_id,
             channel_id,
             preview_slot,
+            clip_buf,
             encoder,
             resizer,
             on_packet,
@@ -443,6 +480,7 @@ fn run_monitor_dxgi_loop(
             stop_flag,
             force_kf,
             preview_slot,
+            clip_buf,
             encoder,
             resizer,
             on_packet,
@@ -480,6 +518,7 @@ fn run_monitor_dxgi_loop(
                         space_id,
                         channel_id,
                         preview_slot,
+                        clip_buf,
                         encoder,
                         resizer,
                         on_packet,
@@ -505,6 +544,7 @@ fn run_monitor_dxgi_loop(
                             space_id,
                             channel_id,
                             preview_slot,
+                            clip_buf,
                             encoder,
                             resizer,
                             on_packet,
@@ -533,6 +573,7 @@ fn run_fallback_monitor_loop(
     stop_flag: &AtomicBool,
     force_kf: &AtomicBool,
     preview_slot: &Mutex<Option<DecodedVideoFrame>>,
+    clip_buf: &Mutex<Option<Arc<ClipBuffer>>>,
     encoder: &mut TileDeltaEncoder,
     resizer: &mut Resizer,
     on_packet: &(dyn Fn(StreamOutboundPacket) + Send + Sync),
@@ -556,6 +597,7 @@ fn run_fallback_monitor_loop(
                 space_id,
                 channel_id,
                 preview_slot,
+                clip_buf,
                 encoder,
                 resizer,
                 on_packet,
@@ -583,6 +625,7 @@ fn run_cached_window_loop(
     stop_flag: &AtomicBool,
     force_kf: &AtomicBool,
     preview_slot: &Mutex<Option<DecodedVideoFrame>>,
+    clip_buf: &Mutex<Option<Arc<ClipBuffer>>>,
     encoder: &mut TileDeltaEncoder,
     resizer: &mut Resizer,
     on_packet: &(dyn Fn(StreamOutboundPacket) + Send + Sync),
@@ -630,6 +673,7 @@ fn run_cached_window_loop(
                     space_id,
                     channel_id,
                     preview_slot,
+                    clip_buf,
                     encoder,
                     resizer,
                     on_packet,
@@ -664,6 +708,7 @@ fn emit_encoded_frame(
     space_id: &str,
     channel_id: &str,
     preview_slot: &Mutex<Option<DecodedVideoFrame>>,
+    clip_buf: &Mutex<Option<Arc<ClipBuffer>>>,
     encoder: &mut TileDeltaEncoder,
     resizer: &mut Resizer,
     on_packet: &(dyn Fn(StreamOutboundPacket) + Send + Sync),
@@ -671,13 +716,16 @@ fn emit_encoded_frame(
     let Some((is_kf, tiles, frame_idx, fps_est, kbps_est)) =
         encoder.encode_frame(scaled_rgba, force_keyframe)
     else {
-        // 0 dirty tiles on a delta frame -> skip transmitting redundant data!
         return;
     };
 
-    // Update local downscaled preview (960×540) wrapped in Arc (zero 8MB clones on UI thread).
     let (pw, ph, prev_rgba) =
         simd_resize_rgba(scaled_rgba, target_w, target_h, prev_w, prev_h, resizer);
+    if let Ok(guard) = clip_buf.lock() {
+        if let Some(ref cb) = *guard {
+            cb.push_video_rgba(&prev_rgba, pw, ph);
+        }
+    }
     if let Ok(mut slot) = preview_slot.lock() {
         *slot = Some(DecodedVideoFrame {
             broadcaster,
@@ -687,6 +735,7 @@ fn emit_encoded_frame(
             frame_index: frame_idx,
             fps_estimate: fps_est,
             bitrate_kbps: kbps_est,
+            is_webcam: false,
         });
     }
 
@@ -700,7 +749,22 @@ fn emit_encoded_frame(
         frame_index: frame_idx,
         is_keyframe: is_kf,
         tiles,
+        is_webcam: false,
     }));
+}
+
+impl VideoFrameCodec for TileDeltaEncoder {
+    fn codec_name(&self) -> &'static str {
+        "tile-delta-simd-jpeg"
+    }
+
+    fn encode_rgba(
+        &mut self,
+        rgba: &[u8],
+        force_keyframe: bool,
+    ) -> Option<(bool, Vec<EncodedVideoTile>, u64, f32, u32)> {
+        self.encode_frame(rgba, force_keyframe)
+    }
 }
 
 /// Multi-core Parallel SIMD Tile-Delta + Strip JPEG Video Encoder.
@@ -865,11 +929,12 @@ impl TileDeltaEncoder {
     fn encode_keyframe_strips(&self, rgba: &[u8]) -> Vec<EncodedVideoTile> {
         let w = self.width;
         let h = self.height;
-        let raw_strip_h = h.div_ceil(KEYFRAME_STRIPS);
+        let num_strips = if h > 1080 { 12 } else { KEYFRAME_STRIPS };
+        let raw_strip_h = h.div_ceil(num_strips);
         let strip_h = ((raw_strip_h.div_ceil(16)) * 16).max(16);
         let q = self.quality;
 
-        let mut strip_ranges = Vec::with_capacity(KEYFRAME_STRIPS);
+        let mut strip_ranges = Vec::with_capacity(num_strips);
         let mut y = 0usize;
         while y < h {
             let sh = strip_h.min(h - y);
@@ -1030,6 +1095,7 @@ impl TileVideoDecoder {
             frame_index: packet.frame_index,
             fps_estimate: self.fps_estimate,
             bitrate_kbps: self.bitrate_kbps,
+            is_webcam: packet.is_webcam,
         })
     }
 }
@@ -1144,6 +1210,16 @@ fn spawn_loopback_audio_thread(
                     |e| warn!(error = %e, "WASAPI loopback stream error"),
                     None,
                 ),
+                SampleFormat::I16 => out_dev.build_input_stream(
+                    cfg,
+                    move |data: &[i16], _| {
+                        let f: Vec<f32> = data.iter().map(|&v| v as f32 / 32768.0).collect();
+                        let stereo = to_stereo_48k(&f, ch, rate);
+                        let _ = tx.try_send(stereo);
+                    },
+                    |e| warn!(error = %e, "WASAPI loopback i16 stream error"),
+                    None,
+                ),
                 _ => return,
             };
             let Ok(stream) = stream_res else {
@@ -1155,7 +1231,7 @@ fn spawn_loopback_audio_thread(
             let Ok(mut encoder) = OpusEncoder::new(48_000, 2, Application::Audio) else {
                 return;
             };
-            encoder.bitrate_bps = 96_000;
+            encoder.bitrate_bps = 192_000;
             let mut accum: Vec<f32> = Vec::with_capacity(960 * 2 * 4);
             let mut opus_buf = [0u8; 1500];
             let mut seq = 0u32;
@@ -1256,6 +1332,7 @@ mod tests {
             frame_index: idx,
             is_keyframe: true,
             tiles,
+            is_webcam: false,
         };
         let t_dec = Instant::now();
         let frame0 = dec.decode_packet(&pkt0).expect("decode keyframe");
@@ -1291,11 +1368,67 @@ mod tests {
             frame_index: idx2,
             is_keyframe: false,
             tiles: tiles2,
+            is_webcam: false,
         };
         let frame1 = dec.decode_packet(&pkt1).expect("decode delta");
         assert_eq!(frame1.frame_index, 1);
         println!(
             "720p60 benchmark: keyframe_enc={kf_ms:.2}ms keyframe_dec={dec_ms:.2}ms 1-tile-delta={delta_ms:.2}ms"
         );
+    }
+
+    #[test]
+    fn parallel_simd_tile_delta_4k60_roundtrip() {
+        let w = 3840u32;
+        let h = 2160u32;
+        let mut rgba = vec![24u8; (w * h * 4) as usize];
+        let broadcaster = LocalIdentity::generate("Bench4K").user_id();
+        let mut enc = TileDeltaEncoder::new(w, h, 60, 24_000);
+        let mut dec = TileVideoDecoder::new();
+
+        let (is_kf, tiles, idx, _, _) = enc.encode_frame(&rgba, true).expect("4k keyframe");
+        assert!(is_kf);
+        assert!(tiles.len() >= 10);
+        let pkt0 = VideoPacket {
+            space_id: "sp".into(),
+            channel_id: "vc".into(),
+            broadcaster,
+            width: w,
+            height: h,
+            fps: 60,
+            frame_index: idx,
+            is_keyframe: true,
+            tiles,
+            is_webcam: false,
+        };
+        let f0 = dec.decode_packet(&pkt0).expect("decode 4k keyframe");
+        assert_eq!(f0.width, w);
+        assert_eq!(f0.height, h);
+
+        for y in 140..180 {
+            for x in 200..240 {
+                let p = (y * w as usize + x) * 4;
+                rgba[p] = 250;
+                rgba[p + 1] = 80;
+                rgba[p + 2] = 60;
+            }
+        }
+        let (is_kf2, tiles2, idx2, _, _) = enc.encode_frame(&rgba, false).expect("4k delta");
+        assert!(!is_kf2);
+        assert_eq!(tiles2.len(), 1);
+        let pkt1 = VideoPacket {
+            space_id: "sp".into(),
+            channel_id: "vc".into(),
+            broadcaster,
+            width: w,
+            height: h,
+            fps: 60,
+            frame_index: idx2,
+            is_keyframe: false,
+            tiles: tiles2,
+            is_webcam: false,
+        };
+        let f1 = dec.decode_packet(&pkt1).expect("decode 4k delta");
+        assert_eq!(f1.frame_index, 1);
     }
 }

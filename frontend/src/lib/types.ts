@@ -174,6 +174,113 @@ export interface CustomSticker {
   created_at_ms: number;
 }
 
+export interface SoundboardClip {
+  id: string;
+  space_id: string;
+  name: string;
+  emoji: string;
+  blob_hash: string;
+  mime: string;
+  duration_ms: number;
+  volume_pct: number;
+  created_by: string;
+  created_at_ms: number;
+}
+
+export interface VoiceParticipant {
+  space_id: string;
+  channel_id: string | null;
+  user_id: string;
+  muted: boolean;
+  deafened: boolean;
+  sharing_screen: boolean;
+  camera_on: boolean;
+  stream_title: string | null;
+}
+
+export interface ActiveVoiceSession {
+  space_id: string;
+  channel_id: string;
+  muted: boolean;
+  deafened: boolean;
+  sharing_screen: boolean;
+  camera_on: boolean;
+  stream_title: string | null;
+  watching_broadcaster: string | null;
+}
+
+export interface VoiceStatePayload {
+  session: ActiveVoiceSession | null;
+  participants: VoiceParticipant[];
+  speaking_user_ids: string[];
+  relay_viewer_count: number;
+  is_relay_tree_active: boolean;
+  device_warning: string | null;
+}
+
+export interface AudioLevelEvent {
+  mic_db: number;
+  speaking: boolean;
+}
+
+export interface SoundboardPlayedEvent {
+  space_id: string;
+  channel_id: string;
+  user_id: string;
+  clip_id: string;
+  clip_name: string;
+  emoji: string;
+  is_entrance: boolean;
+}
+
+export interface CaptureSourceInfo {
+  id: string;
+  title: string;
+  app_name: string;
+  is_monitor: boolean;
+  width: number;
+  height: number;
+  thumb_url: string;
+}
+
+export interface CameraDeviceInfo {
+  index: number;
+  name: string;
+  description: string;
+}
+
+export interface SavedClipInfo {
+  hash: string;
+  filename: string;
+  mime: string;
+  size_bytes: number;
+  duration_ms: number;
+  width: number;
+  height: number;
+  frame_count: number;
+  has_audio: boolean;
+}
+
+export interface VideoStreamStats {
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  hopCount: number;
+  isKeyframe: boolean;
+}
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface AudioDevicesList {
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
+}
+
 export type BlobTransferState = "Pending" | "InProgress" | "Paused" | "Completed" | "Failed";
 
 export interface BlobTransferRecord {
@@ -235,11 +342,13 @@ export interface AppConfig {
     output_device: string | null;
     input_volume: number;
     output_volume: number;
+    stream_volume?: number;
     vad_threshold_db: number;
     push_to_talk: boolean;
     rnnoise_enabled: boolean;
     opus_bitrate_kbps: number;
     entrance_sound: string | null;
+    server_entrance_sounds?: Record<string, string>;
   };
   video: {
     preferred_height: number;
@@ -247,8 +356,18 @@ export interface AppConfig {
     hardware_encoding: boolean;
     capture_system_audio: boolean;
     video_background: string;
+    custom_background_blob?: string | null;
+    preferred_camera_index?: number | null;
     clips_enabled: boolean;
     clip_buffer_secs: number;
+  };
+  keybinds?: {
+    toggle_mute: string;
+    toggle_deafen: string;
+    push_to_talk: string;
+    quick_switcher: string;
+    search_messages: string;
+    save_clip?: string;
   };
   general: {
     minimize_to_tray: boolean;
@@ -369,6 +488,7 @@ export interface SpaceSyncedPayload {
   snapshot: SpaceSnapshot;
   custom_emojis?: CustomEmoji[];
   custom_stickers?: CustomSticker[];
+  soundboard_clips?: SoundboardClip[];
 }
 
 export interface TypingEventPayload {
@@ -397,6 +517,7 @@ export interface BootstrapState {
   known_contacts?: Member[];
   custom_emojis?: CustomEmoji[];
   custom_stickers?: CustomSticker[];
+  soundboard_clips?: SoundboardClip[];
   active_transfers?: BlobTransferRecord[];
 }
 

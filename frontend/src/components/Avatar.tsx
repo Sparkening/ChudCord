@@ -7,6 +7,7 @@ interface AvatarProps {
   seed: string;
   blobHash?: string | null;
   blobRev?: number;
+  revision?: number;
   size?: number;
   status?: PresenceStatus;
   speaking?: boolean;
@@ -34,13 +35,14 @@ export const Avatar: React.FC<AvatarProps> = ({
   seed,
   blobHash,
   blobRev,
+  revision,
   size = 32,
   status,
   speaking,
   borderColor,
   decoration,
 }) => {
-  const url = blobUrl(blobHash, blobRev);
+  const url = blobUrl(blobHash, blobRev ?? revision);
   const dotSize = Math.max(10, Math.round(size * 0.34));
   const hasDeco = decoration && decoration !== "none";
   return (

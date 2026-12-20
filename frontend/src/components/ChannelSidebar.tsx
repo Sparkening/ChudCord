@@ -4,13 +4,16 @@ import {
   ChevronDown,
   CornerDownRight,
   Hash,
+  HeadphoneOff,
   Mail,
   MessageSquare,
+  MicOff,
   Pencil,
   Plus,
   Radio,
   UserPlus,
   Users,
+  Video,
   Volume2,
 } from "lucide-react";
 import { Avatar } from "./Avatar";
@@ -24,6 +27,7 @@ import {
   type ContextMenuItem,
   type Space,
   type UserProfile,
+  type VoiceParticipant,
 } from "../lib/types";
 
 interface ChannelSidebarProps {
@@ -36,6 +40,8 @@ interface ChannelSidebarProps {
   activeHomeTab: "friends" | "dm";
   activeDmId: string | null;
   activeVoiceChannelId: string | null;
+  voiceParticipants?: VoiceParticipant[];
+  speakingUserIds?: string[];
   localProfile: UserProfile;
   myPermissions: number;
   blobRevisions?: Record<string, number>;
@@ -45,9 +51,11 @@ interface ChannelSidebarProps {
   onOpenCreateChannel: (kind: ChannelKind) => void;
   onEditChannel: (channel: Channel) => void;
   onOpenInvite: () => void;
-  onOpenServerSettings: (tab?: "overview" | "roles" | "members" | "emojis" | "stickers") => void;
+  onOpenServerSettings: (tab?: "overview" | "roles" | "members" | "emojis" | "stickers" | "soundboard") => void;
   onOpenDmConnect: (tab: "group" | "friend") => void;
   onOpenSettings: (tab?: string) => void;
+  onSetPeerVolume?: (userId: string, gain: number) => void;
+  onSetPeerMuted?: (userId: string, muted: boolean) => void;
   onContextMenu: (e: React.MouseEvent, items: ContextMenuItem[]) => void;
   onToast: (msg: string) => void;
 }
@@ -75,6 +83,8 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   activeHomeTab,
   activeDmId,
   activeVoiceChannelId,
+  voiceParticipants = [],
+  speakingUserIds = [],
   localProfile,
   myPermissions,
   blobRevisions,
@@ -87,6 +97,8 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onOpenServerSettings,
   onOpenDmConnect,
   onOpenSettings,
+  onSetPeerVolume,
+  onSetPeerMuted,
   onContextMenu,
   onToast,
 }) => {
@@ -335,29 +347,79 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                       );
                     })}
                     <AnimatePresence initial={false}>
-                      {ch.kind === "Voice" && activeVoiceChannelId === ch.id && (
-                        <motion.div
-                          initial={{ height: 0, opacity: 0 }}
-                          animate={{ height: "auto", opacity: 1, transition: { duration: 0.2, ease: EASE_FLUID } }}
-                          exit={{ height: 0, opacity: 0, transition: TRANSITION_EXIT }}
-                          style={{ overflow: "hidden" }}
-                        >
-                          <div className="voice-member-row">
-                            <Avatar
-                              name={localProfile.display_name}
-                              seed={localProfile.user_id}
-                              blobHash={localProfile.avatar_blob}
-                              size={22}
-                              speaking
-                              decoration={localProfile.avatar_decoration}
-                            />
-                            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                              {localProfile.display_name}
-                            </span>
-                            <span className="live-pill">LIVE</span>
-                          </div>
-                        </motion.div>
-                      )}
+                      {(ch.kind === "Voice" || ch.kind === "Stage") &&
+                        (() => {
+                          const membersInCh = voiceParticipants.filter((vp) => vp.channel_id === ch.id);
+                          const shown =
+                            membersInCh.length > 0
+                              ? membersInCh
+                              : activeVoiceChannelId === ch.id
+                              ? [
+                                  {
+                                    space_id: ch.space_id,
+                                    channel_id: ch.id,
+                                    user_id: localProfile.user_id,
+                                    muted: false,
+                                    deafened: false,
+                                    sharing_screen: false,
+                                    camera_on: false,
+                                    stream_title: null,
+                                  },
+                                ]
+                              : [];
+                          if (shown.length === 0) return null;
+                          return (
+                            <motion.div
+                              initial={{ height: 0, opacity: 0 }}
+                              animate={{ height: "auto", opacity: 1, transition: { duration: 0.2, ease: EASE_FLUID } }}
+                              exit={{ height: 0, opacity: 0, transition: TRANSITION_EXIT }}
+                              style={{ overflow: "hidden" }}
+                            >
+                              {shown.map((vp) => {
+                                const prof = profiles[vp.user_id] ?? (vp.user_id === localProfile.user_id ? localProfile : undefined);
+                                const name = prof?.display_name ?? vp.user_id.slice(0, 8);
+                                const isSpeaking = speakingUserIds.includes(vp.user_id) && !vp.muted;
+                                return (
+                                  <div
+                                    key={vp.user_id}
+                                    className="voice-member-row"
+                                    onClick={() => onSelectChannel(ch)}
+                                    onContextMenu={(e) => {
+                                      if (vp.user_id === localProfile.user_id) return;
+                                      onContextMenu(e, [
+                                        { label: "Mute Locally", onClick: () => onSetPeerMuted?.(vp.user_id, true) },
+                                        { label: "Unmute Locally", onClick: () => onSetPeerMuted?.(vp.user_id, false) },
+                                        { label: "Volume: 50%", separatorBefore: true, onClick: () => onSetPeerVolume?.(vp.user_id, 0.5) },
+                                        { label: "Volume: 100%", onClick: () => onSetPeerVolume?.(vp.user_id, 1.0) },
+                                        { label: "Volume: 150%", onClick: () => onSetPeerVolume?.(vp.user_id, 1.5) },
+                                      ]);
+                                    }}
+                                  >
+                                    <Avatar
+                                      name={name}
+                                      seed={vp.user_id}
+                                      blobHash={prof?.avatar_blob}
+                                      revision={prof?.avatar_blob ? blobRevisions?.[prof.avatar_blob] : undefined}
+                                      size={22}
+                                      speaking={isSpeaking}
+                                      decoration={prof?.avatar_decoration}
+                                    />
+                                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", flex: 1 }}>
+                                      {name}
+                                    </span>
+                                    {vp.deafened ? (
+                                      <HeadphoneOff size={12} color="var(--text-muted)" />
+                                    ) : vp.muted ? (
+                                      <MicOff size={12} color="var(--text-muted)" />
+                                    ) : null}
+                                    {vp.camera_on && <Video size={12} color="var(--green)" />}
+                                    {vp.sharing_screen && <span className="live-pill">LIVE</span>}
+                                  </div>
+                                );
+                              })}
+                            </motion.div>
+                          );
+                        })()}
                     </AnimatePresence>
                   </div>
                 );

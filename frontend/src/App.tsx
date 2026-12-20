@@ -15,20 +15,35 @@ import {
   apiDeleteCustomSticker,
   apiDeleteGuildRole,
   apiDeleteMessage,
+  apiDeleteSoundboardClip,
   apiEditMessage,
   apiGenerateFriendTicket,
   apiGenerateInviteTicket,
   apiIngestFilePaths,
   apiJoinSpaceByTicket,
+  apiJoinVoiceChannel,
   apiKickMember,
   apiLeaveSpace,
+  apiLeaveVoiceChannel,
   apiPauseBlobDownload,
+  apiPlaySoundboardClip,
+  apiSaveClip,
   apiSendMessage,
   apiSendTyping,
   apiSetMemberGuildRoles,
+  apiSetPeerMuted,
+  apiSetPeerVolume,
+  apiSetPttPressed,
+  apiSetRnnoise,
+  apiSetVoiceDeafen,
+  apiSetVoiceMute,
   apiSpaceSnapshot,
   apiStartBlobDownload,
+  apiStartCamera,
   apiStartDmWithUser,
+  apiStartScreenShare,
+  apiStopCamera,
+  apiStopScreenShare,
   apiTogglePinMessage,
   apiToggleReaction,
   apiUpdateChannel,
@@ -39,7 +54,9 @@ import {
   apiUpsertCustomEmoji,
   apiUpsertCustomSticker,
   apiUpsertGuildRole,
+  apiUpsertSoundboardClip,
   apiVotePoll,
+  apiWatchStream,
   isTauri,
   subscribeToBackendEvents,
 } from "./lib/bridge";
@@ -47,6 +64,7 @@ import { EASE_FLUID, TRANSITION_DRAWER, TRANSITION_EXIT } from "./lib/motion";
 import {
   PERMISSIONS,
   isBaseTheme,
+  type ActiveVoiceSession,
   type AppConfig,
   type AttachmentRef,
   type BlobProgressEvent,
@@ -57,6 +75,8 @@ import {
   type ContextMenuState,
   type PollOption,
   type PresenceStatus,
+  type SavedClipInfo,
+  type SoundboardPlayedEvent,
   type Space,
   type SpaceMemberProfile,
   type SpaceSnapshot,
@@ -64,18 +84,25 @@ import {
   type ThemeId,
   type TypingPeerState,
   type UserProfile,
+  type VoiceParticipant,
 } from "./lib/types";
 import { TitleBar } from "./components/TitleBar";
 import { ServerRail } from "./components/ServerRail";
 import { ChannelSidebar } from "./components/ChannelSidebar";
 import { UserVoiceDock } from "./components/UserVoiceDock";
 import { MainChat } from "./components/MainChat";
+import { VoiceStageView } from "./components/VoiceStageView";
 import { DmProfilePanel, MemberList } from "./components/MemberList";
 import { FriendsView } from "./components/FriendsView";
 import { ProfilePopout } from "./components/ProfilePopout";
 import { ContextMenu } from "./components/ContextMenu";
 import { SettingsModal } from "./components/SettingsModal";
 import { ImageRemixModal } from "./components/ImageRemixModal";
+import {
+  ClipSavedModal,
+  ScreenSharePickerModal,
+  SoundboardPopover,
+} from "./components/Phase5Modals";
 import {
   ChannelEditorModal,
   CreateJoinServerModal,
@@ -102,6 +129,20 @@ export const App: React.FC = () => {
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
   const [activeVoice, setActiveVoice] = useState<{ spaceId: string; channelId: string; name: string; spaceName: string } | null>(null);
+  const [voiceSession, setVoiceSession] = useState<ActiveVoiceSession | null>(null);
+  const [voiceParticipants, setVoiceParticipants] = useState<VoiceParticipant[]>([]);
+  const [speakingUserIds, setSpeakingUserIds] = useState<string[]>([]);
+  const [micLevelDb, setMicLevelDb] = useState<number>(-90);
+  const [relayViewerCount, setRelayViewerCount] = useState<number>(0);
+  const [isRelayTreeActive, setIsRelayTreeActive] = useState<boolean>(false);
+  const [voiceDeviceWarning, setVoiceDeviceWarning] = useState<string | null>(null);
+  const [viewingVoiceChannelId, setViewingVoiceChannelId] = useState<string | null>(null);
+  const [peerVolumes, setPeerVolumes] = useState<Record<string, number>>({});
+  const [peerMuted, setPeerMuted] = useState<Record<string, boolean>>({});
+  const [floatingSounds, setFloatingSounds] = useState<SoundboardPlayedEvent[]>([]);
+  const [sharePickerOpen, setSharePickerOpen] = useState(false);
+  const [soundboardOpen, setSoundboardOpen] = useState(false);
+  const [savedClip, setSavedClip] = useState<SavedClipInfo | null>(null);
   const [cameraOn, setCameraOn] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [rnnoise, setRnnoise] = useState(true);
@@ -187,6 +228,7 @@ export const App: React.FC = () => {
                 profiles: { ...prev.profiles, ...payload.profiles },
                 custom_emojis: payload.custom_emojis ?? prev.custom_emojis,
                 custom_stickers: payload.custom_stickers ?? prev.custom_stickers,
+                soundboard_clips: payload.soundboard_clips ?? prev.soundboard_clips,
               }
             : prev
         );
@@ -201,12 +243,39 @@ export const App: React.FC = () => {
                 profiles: { ...prev.profiles, ...payload.profiles },
                 custom_emojis: payload.custom_emojis ?? prev.custom_emojis,
                 custom_stickers: payload.custom_stickers ?? prev.custom_stickers,
+                soundboard_clips: payload.soundboard_clips ?? prev.soundboard_clips,
               }
             : prev
         );
         setSnapshots((prev) => ({ ...prev, [payload.space_id]: payload.snapshot }));
         const incoming = payload.spaces.find((s) => s.id === payload.space_id);
         if (incoming) showToast(`New encrypted conversation: ${incoming.name}`);
+      },
+      onVoiceState: (vs) => {
+        setVoiceSession(vs.session);
+        setVoiceParticipants(vs.participants);
+        setSpeakingUserIds(vs.speaking_user_ids);
+        setRelayViewerCount(vs.relay_viewer_count);
+        setIsRelayTreeActive(vs.is_relay_tree_active);
+        setVoiceDeviceWarning(vs.device_warning);
+        if (vs.session) {
+          setMuted(vs.session.muted);
+          setDeafened(vs.session.deafened);
+          setCameraOn(vs.session.camera_on);
+          setSharing(vs.session.sharing_screen);
+        }
+      },
+      onSpeaking: ({ speaking_user_ids }) => {
+        setSpeakingUserIds(speaking_user_ids);
+      },
+      onAudioLevel: ({ mic_db }) => {
+        setMicLevelDb(mic_db);
+      },
+      onSoundboardPlayed: (ev) => {
+        setFloatingSounds((prev) => [...prev.slice(-3), ev]);
+        window.setTimeout(() => {
+          setFloatingSounds((prev) => prev.filter((item) => item !== ev));
+        }, 3200);
       },
       onBlobFetched: ({ hash }) => {
         setLocalBlobs((prev) => ({ ...prev, [hash]: true }));
@@ -271,6 +340,32 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [typingPeers.length]);
 
+  const handleSaveClip = useCallback(async (trimStartMs?: number, trimEndMs?: number) => {
+    try {
+      const clip = await apiSaveClip(trimStartMs, trimEndMs);
+      setSavedClip(clip);
+      showToast(`Saved clip: ${clip.filename}`);
+    } catch (e) {
+      showToast(String(e));
+    }
+  }, [showToast]);
+
+  const handlePlaySoundboard = useCallback(async (clipIdOrPreset: string) => {
+    try {
+      const ev = await apiPlaySoundboardClip(clipIdOrPreset, false, !activeVoice);
+      if (ev) {
+        setFloatingSounds((prev) => [...prev.slice(-3), ev]);
+        window.setTimeout(() => {
+          setFloatingSounds((prev) => prev.filter((item) => item !== ev));
+        }, 3200);
+      } else {
+        showToast("Previewed sound locally");
+      }
+    } catch (e) {
+      showToast(String(e));
+    }
+  }, [activeVoice, showToast]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -284,15 +379,33 @@ export const App: React.FC = () => {
         setPollModalOpen(false);
         setServerSettings((p) => ({ ...p, open: false }));
         setRemixTarget((p) => ({ ...p, open: false }));
+        setSharePickerOpen(false);
+        setSoundboardOpen(false);
+        setSavedClip(null);
+      } else if (e.altKey && (e.key === "c" || e.key === "C")) {
+        e.preventDefault();
+        void handleSaveClip();
+      } else if (boot?.config.audio.push_to_talk && e.code === "Backquote") {
+        void apiSetPttPressed(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (boot?.config.audio.push_to_talk && e.code === "Backquote") {
+        void apiSetPttPressed(false);
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [boot?.config.audio.push_to_talk, handleSaveClip]);
 
   const handleSelectSpace = async (spaceId: string) => {
     setActiveView("guild");
     setActiveSpaceId(spaceId);
+    setViewingVoiceChannelId(null);
     const snap = snapshots[spaceId] ?? (await loadSnapshot(spaceId));
     const firstText = snap.channels.find((c) => c.kind === "Text");
     setActiveChannelId(firstText?.id ?? null);
@@ -302,22 +415,56 @@ export const App: React.FC = () => {
     setActiveView("home");
     setActiveHomeTab("dm");
     setActiveDmId(dmId);
+    setViewingVoiceChannelId(null);
     if (!snapshots[dmId]) {
       await loadSnapshot(dmId);
     }
   };
 
+  const handleJoinVoice = async (ch: Channel) => {
+    const spName = boot?.spaces.find((s) => s.id === ch.space_id)?.name ?? "Guild";
+    setActiveVoice({
+      spaceId: ch.space_id,
+      channelId: ch.id,
+      name: ch.name,
+      spaceName: spName,
+    });
+    setViewingVoiceChannelId(ch.id);
+    try {
+      const vs = await apiJoinVoiceChannel(ch.space_id, ch.id);
+      setVoiceSession(vs.session);
+      setVoiceParticipants(vs.participants);
+      setSpeakingUserIds(vs.speaking_user_ids);
+      setRelayViewerCount(vs.relay_viewer_count);
+      setIsRelayTreeActive(vs.is_relay_tree_active);
+      setVoiceDeviceWarning(vs.device_warning);
+      showToast(`Joined voice: ${ch.name} (${ch.bitrate_kbps || boot?.config.audio.opus_bitrate_kbps || 384} kbps Opus)`);
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleDisconnectVoice = async () => {
+    await apiLeaveVoiceChannel();
+    setActiveVoice(null);
+    setVoiceSession(null);
+    setVoiceParticipants([]);
+    setSpeakingUserIds([]);
+    setCameraOn(false);
+    setSharing(false);
+    setViewingVoiceChannelId(null);
+    setSoundboardOpen(false);
+    showToast("Disconnected from voice");
+  };
+
   const handleSelectChannel = (ch: Channel) => {
-    if (ch.kind === "Voice") {
-      const spName = boot?.spaces.find((s) => s.id === ch.space_id)?.name ?? "Guild";
-      setActiveVoice({
-        spaceId: ch.space_id,
-        channelId: ch.id,
-        name: ch.name,
-        spaceName: spName,
-      });
-      showToast(`Joined voice: ${ch.name} (${boot?.config.audio.opus_bitrate_kbps ?? 384} kbps Opus)`);
+    if (ch.kind === "Voice" || ch.kind === "Stage") {
+      setViewingVoiceChannelId(ch.id);
+      if (activeVoice?.channelId !== ch.id) {
+        void handleJoinVoice(ch);
+      }
     } else {
+      setViewingVoiceChannelId(null);
       setActiveChannelId(ch.id);
     }
   };
@@ -722,11 +869,16 @@ export const App: React.FC = () => {
             activeHomeTab={activeHomeTab}
             activeDmId={activeDmId}
             activeVoiceChannelId={activeVoice?.channelId ?? null}
+            voiceParticipants={voiceParticipants}
+            speakingUserIds={speakingUserIds}
             localProfile={boot.profile}
             myPermissions={currentPermissions}
             blobRevisions={blobRevisions}
             onSelectChannel={handleSelectChannel}
-            onSelectFriends={() => setActiveHomeTab("friends")}
+            onSelectFriends={() => {
+              setActiveHomeTab("friends");
+              setViewingVoiceChannelId(null);
+            }}
             onSelectDm={(id) => void handleSelectDm(id)}
             onOpenCreateChannel={(kind) => setChannelModal({ open: true, kind, editing: null })}
             onEditChannel={(ch) => setChannelModal({ open: true, kind: ch.kind, editing: ch })}
@@ -741,6 +893,14 @@ export const App: React.FC = () => {
             }
             onOpenDmConnect={(tab) => setDmConnectModal({ open: true, tab })}
             onOpenSettings={(t) => setSettingsTab(t ?? "appearance")}
+            onSetPeerVolume={(uid, gain) => {
+              setPeerVolumes((p) => ({ ...p, [uid]: gain }));
+              void apiSetPeerVolume(uid, gain);
+            }}
+            onSetPeerMuted={(uid, m) => {
+              setPeerMuted((p) => ({ ...p, [uid]: m }));
+              void apiSetPeerMuted(uid, m);
+            }}
             onContextMenu={handleContextMenu}
             onToast={showToast}
           />
@@ -761,6 +921,116 @@ export const App: React.FC = () => {
                   onOpenAddFriend={() => setDmConnectModal({ open: true, tab: "friend" })}
                   onToast={showToast}
                 />
+              </motion.div>
+            ) : viewingVoiceChannelId &&
+              currentSnap?.channels.find((c) => c.id === viewingVoiceChannelId) ? (
+              <motion.div
+                key="voice-stage-view"
+                style={{ flex: 1, minWidth: 0, display: "flex" }}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0, transition: { duration: 0.2, ease: EASE_FLUID } }}
+                exit={{ opacity: 0, y: -4, transition: { duration: 0.12 } }}
+              >
+                {(() => {
+                  const vch = currentSnap.channels.find((c) => c.id === viewingVoiceChannelId)!;
+                  return (
+                    <VoiceStageView
+                      channel={vch}
+                      spaceName={currentSpace?.name ?? "Guild"}
+                      session={voiceSession}
+                      participants={voiceParticipants}
+                      speakingUserIds={speakingUserIds}
+                      profiles={boot.profiles}
+                      blobRevisions={blobRevisions}
+                      localUserId={boot.user_id}
+                      opusBitrateKbps={boot.config.audio.opus_bitrate_kbps}
+                      videoBgMode={boot.config.video.video_background || "none"}
+                      relayViewerCount={relayViewerCount}
+                      isRelayTreeActive={isRelayTreeActive}
+                      deviceWarning={voiceDeviceWarning}
+                      peerVolumes={peerVolumes}
+                      peerMuted={peerMuted}
+                      floatingSounds={floatingSounds}
+                      onJoinVoice={() => void handleJoinVoice(vch)}
+                      onDisconnect={() => void handleDisconnectVoice()}
+                      onToggleMute={() => {
+                        const next = !muted;
+                        setMuted(next);
+                        setVoiceSession((s) => (s ? { ...s, muted: next } : s));
+                        setVoiceParticipants((prev) =>
+                          prev.map((p) => (p.user_id === boot.user_id ? { ...p, muted: next } : p))
+                        );
+                        void apiSetVoiceMute(next);
+                      }}
+                      onToggleDeafen={() => {
+                        const next = !deafened;
+                        setDeafened(next);
+                        if (next) setMuted(true);
+                        setVoiceSession((s) =>
+                          s ? { ...s, deafened: next, muted: next ? true : s.muted } : s
+                        );
+                        setVoiceParticipants((prev) =>
+                          prev.map((p) =>
+                            p.user_id === boot.user_id
+                              ? { ...p, deafened: next, muted: next ? true : p.muted }
+                              : p
+                          )
+                        );
+                        void apiSetVoiceDeafen(next);
+                      }}
+                      onToggleCamera={async () => {
+                        if (cameraOn) {
+                          setCameraOn(false);
+                          setVoiceSession((s) => (s ? { ...s, camera_on: false } : s));
+                          setVoiceParticipants((prev) =>
+                            prev.map((p) => (p.user_id === boot.user_id ? { ...p, camera_on: false } : p))
+                          );
+                          await apiStopCamera();
+                        } else {
+                          try {
+                            await apiStartCamera(boot.config.video.preferred_camera_index ?? 0, false);
+                            setCameraOn(true);
+                            setVoiceSession((s) => (s ? { ...s, camera_on: true } : s));
+                            setVoiceParticipants((prev) =>
+                              prev.map((p) => (p.user_id === boot.user_id ? { ...p, camera_on: true } : p))
+                            );
+                          } catch (e) {
+                            showToast(String(e));
+                          }
+                        }
+                      }}
+                      onOpenScreenSharePicker={() => setSharePickerOpen(true)}
+                      onStopScreenShare={async () => {
+                        setSharing(false);
+                        setVoiceSession((s) => (s ? { ...s, sharing_screen: false, stream_title: null } : s));
+                        setVoiceParticipants((prev) =>
+                          prev.map((p) =>
+                            p.user_id === boot.user_id ? { ...p, sharing_screen: false, stream_title: null } : p
+                          )
+                        );
+                        await apiStopScreenShare();
+                      }}
+                      onWatchStream={(broadcasterId, watch) => {
+                        setVoiceSession((s) =>
+                          s ? { ...s, watching_broadcaster: watch ? broadcasterId : null } : s
+                        );
+                        void apiWatchStream(vch.space_id, vch.id, broadcasterId, watch);
+                      }}
+                      onOpenSoundboard={() => setSoundboardOpen((v) => !v)}
+                      onSaveClip={() => void handleSaveClip()}
+                      onSetPeerVolume={(uid, gain) => {
+                        setPeerVolumes((p) => ({ ...p, [uid]: gain }));
+                        void apiSetPeerVolume(uid, gain);
+                      }}
+                      onSetPeerMuted={(uid, m) => {
+                        setPeerMuted((p) => ({ ...p, [uid]: m }));
+                        void apiSetPeerMuted(uid, m);
+                      }}
+                      onContextMenu={handleContextMenu}
+                      onBackToChat={() => setViewingVoiceChannelId(null)}
+                    />
+                  );
+                })()}
               </motion.div>
             ) : (
               <motion.div
@@ -891,38 +1161,101 @@ export const App: React.FC = () => {
           profile={boot.profile}
           muted={muted}
           deafened={deafened}
+          selfSpeaking={speakingUserIds.includes(boot.user_id)}
           voiceChannelName={activeVoice?.name ?? null}
           voiceSpaceName={activeVoice?.spaceName ?? null}
           cameraOn={cameraOn}
           sharing={sharing}
           rnnoise={rnnoise}
           opusBitrateKbps={boot.config.audio.opus_bitrate_kbps}
-          onToggleMute={() => setMuted((m) => !m)}
+          soundboardOpen={soundboardOpen}
+          blobRevisions={blobRevisions}
+          onToggleMute={() => {
+            const next = !muted;
+            setMuted(next);
+            setVoiceSession((s) => (s ? { ...s, muted: next } : s));
+            setVoiceParticipants((prev) =>
+              prev.map((p) => (p.user_id === boot.user_id ? { ...p, muted: next } : p))
+            );
+            void apiSetVoiceMute(next);
+          }}
           onToggleDeafen={() => {
-            setDeafened((d) => {
-              const next = !d;
-              if (next) setMuted(true);
-              return next;
-            });
+            const next = !deafened;
+            setDeafened(next);
+            if (next) setMuted(true);
+            setVoiceSession((s) =>
+              s ? { ...s, deafened: next, muted: next ? true : s.muted } : s
+            );
+            setVoiceParticipants((prev) =>
+              prev.map((p) =>
+                p.user_id === boot.user_id
+                  ? { ...p, deafened: next, muted: next ? true : p.muted }
+                  : p
+              )
+            );
+            void apiSetVoiceDeafen(next);
           }}
-          onDisconnectVoice={() => {
-            setActiveVoice(null);
-            setCameraOn(false);
-            setSharing(false);
-            showToast("Disconnected from voice");
+          onDisconnectVoice={() => void handleDisconnectVoice()}
+          onFocusVoiceChannel={() => {
+            if (activeVoice) {
+              setActiveView("guild");
+              setActiveSpaceId(activeVoice.spaceId);
+              setViewingVoiceChannelId(activeVoice.channelId);
+            }
           }}
-          onToggleCamera={() => {
-            setCameraOn((c) => !c);
-            showToast("Webcam video mesh activates in Phase 5");
+          onToggleCamera={async () => {
+            if (cameraOn) {
+              setCameraOn(false);
+              setVoiceSession((s) => (s ? { ...s, camera_on: false } : s));
+              setVoiceParticipants((prev) =>
+                prev.map((p) => (p.user_id === boot.user_id ? { ...p, camera_on: false } : p))
+              );
+              await apiStopCamera();
+            } else {
+              try {
+                await apiStartCamera(boot.config.video.preferred_camera_index ?? 0, false);
+                setCameraOn(true);
+                setVoiceSession((s) => (s ? { ...s, camera_on: true } : s));
+                setVoiceParticipants((prev) =>
+                  prev.map((p) => (p.user_id === boot.user_id ? { ...p, camera_on: true } : p))
+                );
+              } catch (e) {
+                showToast(String(e));
+              }
+            }
           }}
           onToggleShare={() => {
-            setSharing((s) => !s);
-            showToast("4K60 DXGI screen share activates in Phase 5");
+            if (sharing) {
+              setSharing(false);
+              setVoiceSession((s) => (s ? { ...s, sharing_screen: false, stream_title: null } : s));
+              setVoiceParticipants((prev) =>
+                prev.map((p) =>
+                  p.user_id === boot.user_id ? { ...p, sharing_screen: false, stream_title: null } : p
+                )
+              );
+              void apiStopScreenShare();
+            } else {
+              setSharePickerOpen(true);
+            }
           }}
-          onToggleRnnoise={() => setRnnoise((r) => !r)}
+          onToggleSoundboard={() => setSoundboardOpen((v) => !v)}
+          onSaveClip={() => void handleSaveClip()}
+          onToggleRnnoise={() => {
+            const next = !rnnoise;
+            setRnnoise(next);
+            void apiSetRnnoise(next);
+          }}
           onOpenPopout={() => setPopoutOpen((v) => !v)}
           onOpenSettings={() => setSettingsTab("appearance")}
-          onToast={showToast}
+        />
+
+        <SoundboardPopover
+          open={soundboardOpen}
+          clips={boot.soundboard_clips ?? []}
+          spaces={boot.spaces}
+          inVoice={!!activeVoice}
+          onClose={() => setSoundboardOpen(false)}
+          onPlayClip={(id) => void handlePlaySoundboard(id)}
         />
       </div>
 
@@ -948,6 +1281,8 @@ export const App: React.FC = () => {
             profile={boot.profile}
             config={boot.config}
             spaces={boot.spaces}
+            soundboardClips={boot.soundboard_clips ?? []}
+            micLevelDb={micLevelDb}
             blobRevisions={blobRevisions}
             activeTheme={activeTheme}
             compactMode={compactMode}
@@ -1041,6 +1376,7 @@ export const App: React.FC = () => {
         members={srvSettingsSnap?.members ?? []}
         customEmojis={boot.custom_emojis ?? []}
         customStickers={boot.custom_stickers ?? []}
+        soundboardClips={boot.soundboard_clips ?? []}
         blobRevisions={blobRevisions}
         profiles={boot.profiles}
         localUserId={boot.user_id}
@@ -1162,7 +1498,99 @@ export const App: React.FC = () => {
           );
           showToast("Deleted sticker");
         }}
+        onUpsertSoundboard={async (clipId, name, emoji, blobHash, mime, durationMs, volumePct) => {
+          if (!srvSettingsSpace) return;
+          const saved = await apiUpsertSoundboardClip(
+            srvSettingsSpace.id,
+            clipId,
+            name,
+            emoji,
+            blobHash,
+            mime,
+            durationMs,
+            volumePct
+          );
+          setBoot((prev) => {
+            if (!prev) return prev;
+            const list = prev.soundboard_clips ?? [];
+            const exists = list.some((c) => c.id === saved.id);
+            return {
+              ...prev,
+              soundboard_clips: exists
+                ? list.map((c) => (c.id === saved.id ? saved : c))
+                : [...list, saved],
+            };
+          });
+        }}
+        onDeleteSoundboard={async (clipId) => {
+          if (!srvSettingsSpace) return;
+          await apiDeleteSoundboardClip(srvSettingsSpace.id, clipId);
+          setBoot((prev) =>
+            prev
+              ? { ...prev, soundboard_clips: (prev.soundboard_clips ?? []).filter((c) => c.id !== clipId) }
+              : prev
+          );
+          showToast("Deleted soundboard clip");
+        }}
+        onPlaySoundboard={(clipId) => void handlePlaySoundboard(clipId)}
         onToast={showToast}
+      />
+
+      <ScreenSharePickerModal
+        open={sharePickerOpen}
+        defaultHeight={boot.config.video.preferred_height}
+        defaultFps={boot.config.video.preferred_fps}
+        defaultSystemAudio={boot.config.video.capture_system_audio}
+        onClose={() => setSharePickerOpen(false)}
+        onStartShare={async ({ sourceId, width, height, fps, systemAudio, title }) => {
+          try {
+            await apiStartScreenShare(sourceId, width, height, fps, systemAudio, title);
+            setSharing(true);
+            setVoiceSession((s) => (s ? { ...s, sharing_screen: true, stream_title: title } : s));
+            setVoiceParticipants((prev) =>
+              prev.map((p) =>
+                p.user_id === boot.user_id
+                  ? { ...p, sharing_screen: true, stream_title: title }
+                  : p
+              )
+            );
+            showToast(`Sharing "${title}" (${height >= 2160 ? "4K" : `${height}p`} ${fps}fps)`);
+          } catch (e) {
+            showToast(String(e));
+          }
+        }}
+      />
+
+      <ClipSavedModal
+        clip={savedClip}
+        spaces={boot.spaces}
+        channelsBySpace={Object.fromEntries(
+          Object.entries(snapshots).map(([sid, sn]) => [sid, sn.channels])
+        )}
+        activeSpaceId={currentSpaceId}
+        activeChannelId={currentChannel?.id ?? null}
+        onClose={() => setSavedClip(null)}
+        onSaveTrimmed={async (startMs, endMs) => {
+          try {
+            const trimmed = await apiSaveClip(startMs, endMs);
+            setSavedClip(trimmed);
+            showToast(`Applied trim (${(trimmed.duration_ms / 1000).toFixed(1)}s)`);
+          } catch (e) {
+            showToast(String(e));
+          }
+        }}
+        onShareToChannel={async (spId, chId, clip) => {
+          await apiSendMessage(spId, chId, "", null, [
+            {
+              hash: clip.hash,
+              filename: clip.filename,
+              mime: clip.mime,
+              size_bytes: clip.size_bytes,
+            },
+          ]);
+          await loadSnapshot(spId);
+          showToast(`Shared clip to chat`);
+        }}
       />
 
       <ImageRemixModal

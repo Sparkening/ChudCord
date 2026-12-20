@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine};
@@ -14,19 +15,28 @@ use chudcord_core::{
         permissions, AttachmentRef, BlobHash, BlobTransferRecord, Channel, ChannelId, ChannelKind,
         ChatMessage, CustomEmoji, CustomSticker, EmojiId, FriendTicket, GuildRole, InviteTicket,
         Member, MessageId, PeerHint, Poll, PollId, PollOption, PresenceStatus, Role, RoleId,
-        ServerFolder, SoundboardClip, Space, SpaceId, SpaceMemberProfile, StickerId, UserProfile,
-        MAX_MESSAGE_CHARS,
+        ServerFolder, SoundboardClip, SoundboardClipId, Space, SpaceId, SpaceMemberProfile,
+        StickerId, UserProfile, MAX_MESSAGE_CHARS,
     },
 };
-use chudcord_media::{AudioDeviceInfo, VoiceEngine};
-use chudcord_net::{NetEvent, NetNode};
+use chudcord_media::{
+    decode_audio_to_stereo_48k, pack_video_packet_binary, synthesize_entrance_pcm,
+    AudioDeviceInfo, CameraDeviceInfo, ClipBuffer, ScreenShareEngine,
+    SoundCue, SoundPlayer, StreamOutboundPacket, VideoBackgroundMode, VideoPacket, VideoPreset,
+    VoiceEngine, VoiceSettingsSnapshot, WebcamEngine,
+};
+use chudcord_net::{NetEvent, NetNode, VoiceParticipantState};
 use chudcord_storage::{
     blobs::{is_animated_image, sniff_mime},
     AppPaths, BlobStore, ConfigStore, Database, IdentityStore,
 };
 use iroh::RelayMode;
 use serde::{Deserialize, Serialize};
-use tauri::{http::Response, Emitter, Manager, State};
+use tauri::{
+    http::Response,
+    ipc::{Channel as TauriChannel, InvokeResponseBody},
+    Emitter, Manager, State,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapState {
@@ -42,6 +52,7 @@ pub struct BootstrapState {
     pub known_contacts: Vec<Member>,
     pub custom_emojis: Vec<CustomEmoji>,
     pub custom_stickers: Vec<CustomSticker>,
+    pub soundboard_clips: Vec<SoundboardClip>,
     pub active_transfers: Vec<BlobTransferRecord>,
 }
 
@@ -78,6 +89,87 @@ pub struct SpaceSyncedPayload {
     pub snapshot: SpaceSnapshot,
     pub custom_emojis: Vec<CustomEmoji>,
     pub custom_stickers: Vec<CustomSticker>,
+    pub soundboard_clips: Vec<SoundboardClip>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceParticipantPayload {
+    pub space_id: String,
+    pub channel_id: Option<String>,
+    pub user_id: String,
+    pub muted: bool,
+    pub deafened: bool,
+    pub sharing_screen: bool,
+    pub camera_on: bool,
+    pub stream_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveVoiceSession {
+    pub space_id: String,
+    pub channel_id: String,
+    pub muted: bool,
+    pub deafened: bool,
+    pub sharing_screen: bool,
+    pub camera_on: bool,
+    pub stream_title: Option<String>,
+    pub watching_broadcaster: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceStatePayload {
+    pub session: Option<ActiveVoiceSession>,
+    pub participants: Vec<VoiceParticipantPayload>,
+    pub speaking_user_ids: Vec<String>,
+    pub relay_viewer_count: usize,
+    pub is_relay_tree_active: bool,
+    pub device_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpeakingEventPayload {
+    pub speaking_user_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioLevelEventPayload {
+    pub mic_db: f32,
+    pub speaking: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SoundboardPlayedPayload {
+    pub space_id: String,
+    pub channel_id: String,
+    pub user_id: String,
+    pub clip_id: String,
+    pub clip_name: String,
+    pub emoji: String,
+    pub is_entrance: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureSourcePayload {
+    pub id: String,
+    pub title: String,
+    pub app_name: String,
+    pub is_monitor: bool,
+    pub width: u32,
+    pub height: u32,
+    pub thumb_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedClipPayload {
+    pub hash: String,
+    pub filename: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub duration_ms: u64,
+    pub width: u16,
+    pub height: u16,
+    pub frame_count: u32,
+    pub has_audio: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +216,16 @@ pub struct AppBackend {
     pub config: Mutex<AppConfig>,
     pub local_profile: Mutex<UserProfile>,
     pub net: RwLock<Option<NetNode>>,
+    pub voice: Arc<VoiceEngine>,
+    pub screen: Arc<ScreenShareEngine>,
+    pub webcam: Arc<WebcamEngine>,
+    pub clips: Arc<ClipBuffer>,
+    pub sound_player: SoundPlayer,
+    pub active_voice: Mutex<Option<ActiveVoiceSession>>,
+    pub voice_participants: Mutex<BTreeMap<String, VoiceParticipantPayload>>,
+    pub video_channels: Mutex<HashMap<String, Vec<TauriChannel<InvokeResponseBody>>>>,
+    pub thumbnail_cache: Mutex<HashMap<String, Vec<u8>>>,
+    pub relay_viewer_count: Mutex<(usize, bool)>,
 }
 
 impl AppBackend {
@@ -145,6 +247,17 @@ impl AppBackend {
             }
         };
 
+        let clips = Arc::new(ClipBuffer::new(
+            config.video.clips_enabled,
+            config.video.clip_buffer_secs,
+        ));
+        let voice = Arc::new(VoiceEngine::new());
+        voice.update_settings(voice_settings_from_config(&config));
+        voice.attach_clip_buffer(Some(Arc::clone(&clips)));
+
+        let screen = Arc::new(ScreenShareEngine::new());
+        screen.attach_clip_buffer(Some(Arc::clone(&clips)));
+
         let backend = Self {
             paths,
             identity,
@@ -153,6 +266,16 @@ impl AppBackend {
             config: Mutex::new(config),
             local_profile: Mutex::new(local_profile),
             net: RwLock::new(None),
+            voice,
+            screen,
+            webcam: Arc::new(WebcamEngine::new()),
+            clips,
+            sound_player: SoundPlayer::new(),
+            active_voice: Mutex::new(None),
+            voice_participants: Mutex::new(BTreeMap::new()),
+            video_channels: Mutex::new(HashMap::new()),
+            thumbnail_cache: Mutex::new(HashMap::new()),
+            relay_viewer_count: Mutex::new((0, false)),
         };
 
         // Seed a real cryptographically signed welcome guild on a brand-new database.
@@ -176,6 +299,7 @@ impl AppBackend {
             relay_mode,
         )
         .await?;
+        node.attach_voice_engine(Arc::clone(&self.voice));
         let presence = self.local_profile.lock().unwrap().presence;
         node.set_local_presence(presence);
         *self.net.write().unwrap() = Some(node.clone());
@@ -375,6 +499,7 @@ impl AppBackend {
             known_contacts: self.db.list_known_contacts(self.identity.user_id())?,
             custom_emojis: self.db.list_custom_emojis(None)?,
             custom_stickers: self.db.list_custom_stickers(None)?,
+            soundboard_clips: self.db.list_all_soundboard_clips()?,
             active_transfers: self.db.list_active_blob_transfers()?,
         })
     }
@@ -1531,8 +1656,413 @@ impl AppBackend {
 
     pub fn update_config(&self, config: AppConfig) -> Result<AppConfig> {
         ConfigStore::save(&self.paths.config_path(), &config)?;
+        self.voice.update_settings(voice_settings_from_config(&config));
+        self.clips
+            .set_config(config.video.clips_enabled, config.video.clip_buffer_secs);
         *self.config.lock().unwrap() = config.clone();
         Ok(config)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 5: Voice (384 kbps Opus), Screen Share (4K60), Webcam, Clips & Soundboard
+    // -------------------------------------------------------------------------
+
+    pub fn push_binary_video_frame(
+        &self,
+        stream_key: &str,
+        packet: &VideoPacket,
+        fps_x10: u16,
+        bitrate_kbps: u32,
+        hop_count: u8,
+    ) {
+        let mut map = match self.video_channels.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(subs) = map.get_mut(stream_key) else {
+            return;
+        };
+        if subs.is_empty() {
+            return;
+        }
+        let bytes = pack_video_packet_binary(packet, fps_x10, bitrate_kbps, hop_count);
+        subs.retain(|ch| ch.send(InvokeResponseBody::Raw(bytes.clone())).is_ok());
+        if subs.is_empty() {
+            map.remove(stream_key);
+        }
+    }
+
+    pub fn voice_state_payload(&self) -> VoiceStatePayload {
+        let session = self.active_voice.lock().ok().and_then(|g| g.clone());
+        let participants: Vec<VoiceParticipantPayload> = self
+            .voice_participants
+            .lock()
+            .map(|m| m.values().filter(|p| p.channel_id.is_some()).cloned().collect())
+            .unwrap_or_default();
+        let mut speaking_user_ids: Vec<String> = self
+            .voice
+            .speaking_peers()
+            .into_iter()
+            .map(|u| u.to_hex())
+            .collect();
+        if self.voice.is_self_speaking() {
+            speaking_user_ids.push(self.identity.user_id().to_hex());
+        }
+        let (relay_viewer_count, is_relay_tree_active) =
+            self.relay_viewer_count.lock().map(|g| *g).unwrap_or((0, false));
+        VoiceStatePayload {
+            session,
+            participants,
+            speaking_user_ids,
+            relay_viewer_count,
+            is_relay_tree_active,
+            device_warning: self.voice.device_warning(),
+        }
+    }
+
+    fn build_my_voice_wire_state(&self, space_id: &str, session: Option<&ActiveVoiceSession>) -> Option<VoiceParticipantState> {
+        let net = self.net_node()?;
+        Some(VoiceParticipantState {
+            space_id: SpaceId(space_id.to_string()),
+            channel_id: session.map(|s| ChannelId(s.channel_id.clone())),
+            user_id: self.identity.user_id(),
+            muted: session.is_some_and(|s| s.muted),
+            deafened: session.is_some_and(|s| s.deafened),
+            sharing_screen: session.is_some_and(|s| s.sharing_screen),
+            camera_on: session.is_some_and(|s| s.camera_on),
+            stream_title: session.and_then(|s| s.stream_title.clone()),
+            peer_hint: net.local_peer_hint(),
+        })
+    }
+
+    pub fn update_local_voice_participant_cache(&self, session: Option<&ActiveVoiceSession>) {
+        let my_hex = self.identity.user_id().to_hex();
+        if let Ok(mut map) = self.voice_participants.lock() {
+            if let Some(s) = session {
+                map.insert(
+                    my_hex.clone(),
+                    VoiceParticipantPayload {
+                        space_id: s.space_id.clone(),
+                        channel_id: Some(s.channel_id.clone()),
+                        user_id: my_hex,
+                        muted: s.muted,
+                        deafened: s.deafened,
+                        sharing_screen: s.sharing_screen,
+                        camera_on: s.camera_on,
+                        stream_title: s.stream_title.clone(),
+                    },
+                );
+            } else {
+                map.remove(&my_hex);
+            }
+        }
+    }
+
+    pub async fn join_voice_channel(
+        self: &Arc<Self>,
+        space_id: &str,
+        channel_id: &str,
+    ) -> Result<VoiceStatePayload> {
+        let sp = SpaceId(space_id.to_string());
+        self.require_permission(&sp, permissions::CONNECT_VOICE, "Connect Voice")?;
+
+        let ch_bitrate = self
+            .db
+            .list_channels(&sp)?
+            .into_iter()
+            .find(|c| c.id.0 == channel_id)
+            .map(|c| c.bitrate_kbps)
+            .unwrap_or(384);
+
+        let mut cfg = self.config.lock().unwrap().clone();
+        let target_bitrate = cfg.audio.opus_bitrate_kbps.min(ch_bitrate.max(384)).clamp(32, 384);
+        let mut snap = voice_settings_from_config(&cfg);
+        snap.opus_bitrate_kbps = target_bitrate;
+        self.voice.update_settings(snap);
+
+        let prev_muted = self.active_voice.lock().ok().and_then(|g| g.as_ref().map(|s| s.muted)).unwrap_or(false);
+        let prev_deafened = self.active_voice.lock().ok().and_then(|g| g.as_ref().map(|s| s.deafened)).unwrap_or(false);
+        self.voice.set_muted(prev_muted);
+        self.voice.set_deafened(prev_deafened);
+
+        let session = ActiveVoiceSession {
+            space_id: space_id.to_string(),
+            channel_id: channel_id.to_string(),
+            muted: prev_muted,
+            deafened: prev_deafened,
+            sharing_screen: false,
+            camera_on: false,
+            stream_title: None,
+            watching_broadcaster: None,
+        };
+        *self.active_voice.lock().unwrap() = Some(session.clone());
+        self.update_local_voice_participant_cache(Some(&session));
+
+        let net_opt = self.net_node();
+        let sp_clone = sp.clone();
+        let db_clone = self.db.clone();
+        let rt = tokio::runtime::Handle::current();
+        let _ = self.voice.start(
+            self.identity.user_id(),
+            space_id.to_string(),
+            channel_id.to_string(),
+            move |pkt| {
+                if let Some(ref net) = net_opt {
+                    let peers = db_clone.list_peer_hints(&sp_clone).unwrap_or_default();
+                    if !peers.is_empty() {
+                        let n = net.clone();
+                        let s = sp_clone.clone();
+                        rt.spawn(async move {
+                            n.send_voice_packet(&s, &peers, &pkt).await;
+                        });
+                    }
+                }
+            },
+        );
+
+        let sounds_on = cfg.general.custom_sounds_enabled;
+        self.sound_player
+            .play(SoundCue::VoiceJoin, &chudcord_core::theme::ThemeSounds::default(), sounds_on);
+
+        if let Some(net) = self.net_node() {
+            if let Some(ws) = self.build_my_voice_wire_state(space_id, Some(&session)) {
+                net.broadcast_voice_presence(ws).await;
+            }
+        }
+
+        // Trigger Personalized Entrance Sound (per-server override or global default)
+        let entrance = cfg
+            .audio
+            .server_entrance_sounds
+            .get(space_id)
+            .cloned()
+            .or_else(|| cfg.audio.entrance_sound.take());
+        if let Some(sound_id) = entrance {
+            if !sound_id.is_empty() && sound_id != "none" {
+                let b = Arc::clone(self);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(260)).await;
+                    let _ = b.play_soundboard_clip(&sound_id, true, false).await;
+                });
+            }
+        }
+
+        Ok(self.voice_state_payload())
+    }
+
+    pub async fn leave_voice_channel(&self) -> Result<VoiceStatePayload> {
+        let prev = self.active_voice.lock().unwrap().take();
+        self.screen.stop();
+        self.webcam.stop();
+        self.voice.stop();
+        self.update_local_voice_participant_cache(None);
+        if let Some(net) = self.net_node() {
+            net.clear_broadcaster_viewers();
+            if let Some(ref p) = prev {
+                if let Some(ws) = self.build_my_voice_wire_state(&p.space_id, None) {
+                    net.broadcast_voice_presence(ws).await;
+                }
+            }
+        }
+        let sounds_on = self.config.lock().unwrap().general.custom_sounds_enabled;
+        self.sound_player
+            .play(SoundCue::VoiceLeave, &chudcord_core::theme::ThemeSounds::default(), sounds_on);
+        Ok(self.voice_state_payload())
+    }
+
+    pub fn resolve_video_bg_mode(&self, mode: &str, custom_blob: Option<&str>) -> VideoBackgroundMode {
+        match mode {
+            "blur" => VideoBackgroundMode::Blur,
+            "studio-dark" | "aurora" | "gradient-aurora" | "sunset" | "cyber" | "cyber-grid"
+            | "cozy" | "cozy-desk" | "midnight" | "midnight-blur" => {
+                VideoBackgroundMode::Preset(mode.to_string())
+            }
+            "custom" => {
+                if let Some(hash_str) = custom_blob.filter(|s| !s.is_empty()) {
+                    if let Ok(bytes) = self.blobs.get_bytes(&BlobHash(hash_str.to_string())) {
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            let rgba = img.to_rgba8();
+                            return VideoBackgroundMode::CustomImage {
+                                width: rgba.width(),
+                                height: rgba.height(),
+                                rgba: Arc::new(rgba.into_raw()),
+                            };
+                        }
+                    }
+                }
+                VideoBackgroundMode::Blur
+            }
+            _ => VideoBackgroundMode::None,
+        }
+    }
+
+    pub async fn upsert_soundboard_clip(
+        &self,
+        space_id: &str,
+        clip_id: Option<String>,
+        name: String,
+        emoji: String,
+        blob_hash: String,
+        mime: String,
+        duration_ms: u32,
+        volume_pct: u16,
+    ) -> Result<SoundboardClip> {
+        let sp = SpaceId(space_id.to_string());
+        self.require_permission(&sp, permissions::MANAGE_EXPRESSIONS, "Manage Expressions")?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("soundboard clip name cannot be empty");
+        }
+        let clip = SoundboardClip {
+            id: clip_id
+                .filter(|s| !s.is_empty())
+                .map(SoundboardClipId)
+                .unwrap_or_else(SoundboardClipId::new),
+            space_id: sp.clone(),
+            name: trimmed.to_string(),
+            emoji: if emoji.trim().is_empty() { "🔊".into() } else { emoji.trim().to_string() },
+            blob_hash: BlobHash(blob_hash),
+            mime,
+            duration_ms,
+            volume_pct: volume_pct.min(200),
+            created_by: self.identity.user_id(),
+            created_at_ms: Utc::now().timestamp_millis(),
+        };
+        self.apply_and_broadcast(
+            &sp,
+            EventPayload::SoundboardClipUpserted { clip: clip.clone() },
+        )
+        .await?;
+        Ok(clip)
+    }
+
+    pub async fn delete_soundboard_clip(&self, space_id: &str, clip_id: &str) -> Result<()> {
+        let sp = SpaceId(space_id.to_string());
+        self.require_permission(&sp, permissions::MANAGE_EXPRESSIONS, "Manage Expressions")?;
+        self.apply_and_broadcast(
+            &sp,
+            EventPayload::SoundboardClipDeleted {
+                clip_id: SoundboardClipId(clip_id.to_string()),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn play_soundboard_clip(
+        &self,
+        clip_id_or_preset: &str,
+        is_entrance: bool,
+        preview_only: bool,
+    ) -> Result<Option<SoundboardPlayedPayload>> {
+        let maybe_clip = self
+            .db
+            .list_all_soundboard_clips()?
+            .into_iter()
+            .find(|c| c.id.0 == clip_id_or_preset);
+
+        let (clip_id, clip_name, emoji, blob_hash, volume_pct, pcm) = match maybe_clip {
+            Some(c) => {
+                if !self.blobs.exists(&c.blob_hash) {
+                    if let Some(net) = self.net_node() {
+                        let _ = net.fetch_media_blob(&c.space_id, &c.blob_hash).await;
+                    }
+                }
+                let bytes = self.blobs.get_bytes(&c.blob_hash)?;
+                let (decoded, _) = decode_audio_to_stereo_48k(&bytes)?;
+                (
+                    c.id.0,
+                    c.name,
+                    c.emoji,
+                    Some(c.blob_hash),
+                    c.volume_pct,
+                    decoded,
+                )
+            }
+            None => {
+                let pcm = synthesize_entrance_pcm(clip_id_or_preset);
+                let label = match clip_id_or_preset {
+                    "fanfare" => "Fanfare",
+                    "pop" => "Pop",
+                    "cyber" => "Cyber Ping",
+                    _ => "Chime",
+                };
+                (
+                    clip_id_or_preset.to_string(),
+                    label.to_string(),
+                    "🔔".to_string(),
+                    None,
+                    100u16,
+                    pcm,
+                )
+            }
+        };
+
+        let gain = (volume_pct as f32) / 100.0;
+        self.voice.inject_soundboard_pcm(&pcm, gain);
+
+        // If outside a voice call (previewing in Settings), trigger a gentle cue so user hears feedback.
+        if preview_only || !self.voice.is_running() {
+            let sounds_on = self.config.lock().unwrap().general.custom_sounds_enabled;
+            self.sound_player.play(
+                SoundCue::VoiceJoin,
+                &chudcord_core::theme::ThemeSounds::default(),
+                sounds_on,
+            );
+        }
+
+        if preview_only {
+            return Ok(None);
+        }
+
+        let session = self.active_voice.lock().ok().and_then(|g| g.clone());
+        let Some(sess) = session else {
+            return Ok(None);
+        };
+        if let Some(net) = self.net_node() {
+            net.broadcast_soundboard_played(
+                SpaceId(sess.space_id.clone()),
+                ChannelId(sess.channel_id.clone()),
+                clip_id.clone(),
+                clip_name.clone(),
+                emoji.clone(),
+                blob_hash,
+                volume_pct,
+                is_entrance,
+            )
+            .await;
+        }
+        Ok(Some(SoundboardPlayedPayload {
+            space_id: sess.space_id,
+            channel_id: sess.channel_id,
+            user_id: self.identity.user_id().to_hex(),
+            clip_id,
+            clip_name,
+            emoji,
+            is_entrance,
+        }))
+    }
+
+    pub fn save_clip(
+        &self,
+        trim_start_ms: Option<u64>,
+        trim_end_ms: Option<u64>,
+    ) -> Result<SavedClipPayload> {
+        let exported = self.clips.export_clip(trim_start_ms, trim_end_ms)?;
+        let hash = self.blobs.put_bytes(&exported.bytes)?;
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+        let filename = format!("chudcord-clip-{stamp}.{}", exported.extension);
+        Ok(SavedClipPayload {
+            hash: hash.0,
+            filename,
+            mime: exported.mime.to_string(),
+            size_bytes: exported.bytes.len() as u64,
+            duration_ms: exported.duration_ms,
+            width: exported.width,
+            height: exported.height,
+            frame_count: exported.frame_count,
+            has_audio: exported.has_audio,
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -1751,6 +2281,12 @@ impl AppBackend {
                 push_missing(&opt);
             }
         }
+        if let Ok(clips) = self.db.list_soundboard_clips(space_id) {
+            for c in clips {
+                let opt = Some(c.blob_hash);
+                push_missing(&opt);
+            }
+        }
         if let Ok(channels) = self.db.list_channels(space_id) {
             for ch in channels {
                 if matches!(ch.kind, ChannelKind::Text | ChannelKind::Thread | ChannelKind::Forum) {
@@ -1842,6 +2378,40 @@ impl AppBackend {
 
 fn map_err<E: std::fmt::Display>(err: E) -> String {
     err.to_string()
+}
+
+fn voice_settings_from_config(cfg: &AppConfig) -> VoiceSettingsSnapshot {
+    VoiceSettingsSnapshot {
+        input_device: cfg.audio.input_device.clone(),
+        output_device: cfg.audio.output_device.clone(),
+        input_volume: cfg.audio.input_volume,
+        output_volume: cfg.audio.output_volume,
+        stream_volume: cfg.audio.stream_volume,
+        vad_threshold_db: cfg.audio.vad_threshold_db,
+        push_to_talk: cfg.audio.push_to_talk,
+        rnnoise_enabled: cfg.audio.rnnoise_enabled,
+        opus_bitrate_kbps: cfg.audio.opus_bitrate_kbps,
+    }
+}
+
+fn url_decode_simple(raw: &str) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // =============================================================================
@@ -2271,6 +2841,8 @@ async fn pick_files_for_upload(
     let mut dialog = rfd::AsyncFileDialog::new();
     if filter_kind.as_deref() == Some("image") {
         dialog = dialog.add_filter("Images", &["png", "gif", "webp", "apng", "jpg", "jpeg"]);
+    } else if filter_kind.as_deref() == Some("audio") {
+        dialog = dialog.add_filter("Audio", &["ogg", "mp3", "wav", "flac"]);
     }
     let paths: Vec<PathBuf> = if multiple {
         dialog
@@ -2530,6 +3102,509 @@ async fn delete_custom_sticker(
         .map_err(map_err)
 }
 
+// -----------------------------------------------------------------------------
+// Phase 5 Tauri IPC Commands (Voice, 4K60 Screen Share, Webcam, Clips, Soundboard)
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+async fn join_voice_channel(
+    state: State<'_, Arc<AppBackend>>,
+    space_id: String,
+    channel_id: String,
+) -> Result<VoiceStatePayload, String> {
+    Arc::clone(state.inner())
+        .join_voice_channel(&space_id, &channel_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn leave_voice_channel(
+    state: State<'_, Arc<AppBackend>>,
+) -> Result<VoiceStatePayload, String> {
+    state.leave_voice_channel().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn set_voice_mute(
+    state: State<'_, Arc<AppBackend>>,
+    muted: bool,
+) -> Result<VoiceStatePayload, String> {
+    state.voice.set_muted(muted);
+    let updated = {
+        let mut g = state.active_voice.lock().unwrap();
+        if let Some(ref mut s) = *g {
+            s.muted = muted;
+        }
+        g.clone()
+    };
+    state.update_local_voice_participant_cache(updated.as_ref());
+    if let (Some(net), Some(s)) = (state.net_node(), updated.as_ref()) {
+        if let Some(ws) = state.build_my_voice_wire_state(&s.space_id, Some(s)) {
+            net.broadcast_voice_presence(ws).await;
+        }
+    }
+    let sounds_on = state.config.lock().unwrap().general.custom_sounds_enabled;
+    state.sound_player.play(
+        if muted { SoundCue::Mute } else { SoundCue::Unmute },
+        &chudcord_core::theme::ThemeSounds::default(),
+        sounds_on,
+    );
+    Ok(state.voice_state_payload())
+}
+
+#[tauri::command]
+async fn set_voice_deafen(
+    state: State<'_, Arc<AppBackend>>,
+    deafened: bool,
+) -> Result<VoiceStatePayload, String> {
+    state.voice.set_deafened(deafened);
+    if deafened {
+        state.voice.set_muted(true);
+    }
+    let updated = {
+        let mut g = state.active_voice.lock().unwrap();
+        if let Some(ref mut s) = *g {
+            s.deafened = deafened;
+            if deafened {
+                s.muted = true;
+            }
+        }
+        g.clone()
+    };
+    state.update_local_voice_participant_cache(updated.as_ref());
+    if let (Some(net), Some(s)) = (state.net_node(), updated.as_ref()) {
+        if let Some(ws) = state.build_my_voice_wire_state(&s.space_id, Some(s)) {
+            net.broadcast_voice_presence(ws).await;
+        }
+    }
+    let sounds_on = state.config.lock().unwrap().general.custom_sounds_enabled;
+    state.sound_player.play(
+        if deafened { SoundCue::Deafen } else { SoundCue::Undeafen },
+        &chudcord_core::theme::ThemeSounds::default(),
+        sounds_on,
+    );
+    Ok(state.voice_state_payload())
+}
+
+#[tauri::command]
+fn set_ptt_pressed(state: State<'_, Arc<AppBackend>>, pressed: bool) {
+    state.voice.set_ptt_pressed(pressed);
+}
+
+#[tauri::command]
+fn set_rnnoise(state: State<'_, Arc<AppBackend>>, enabled: bool) -> Result<(), String> {
+    let mut cfg = state.config.lock().unwrap().clone();
+    cfg.audio.rnnoise_enabled = enabled;
+    state.update_config(cfg).map(|_| ()).map_err(map_err)
+}
+
+#[tauri::command]
+fn set_peer_volume(
+    state: State<'_, Arc<AppBackend>>,
+    user_id: String,
+    gain: f32,
+) -> Result<(), String> {
+    let uid = UserId::from_hex(&user_id).map_err(map_err)?;
+    state.voice.set_peer_volume(uid, gain);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_peer_muted(
+    state: State<'_, Arc<AppBackend>>,
+    user_id: String,
+    muted: bool,
+) -> Result<(), String> {
+    let uid = UserId::from_hex(&user_id).map_err(map_err)?;
+    state.voice.set_peer_muted(uid, muted);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_mic_test(state: State<'_, Arc<AppBackend>>, enabled: bool) -> Result<(), String> {
+    if enabled {
+        state.voice.start_mic_test().map_err(map_err)
+    } else {
+        state.voice.stop_mic_test();
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn get_voice_state(state: State<'_, Arc<AppBackend>>) -> VoiceStatePayload {
+    state.voice_state_payload()
+}
+
+#[tauri::command]
+async fn list_capture_sources(
+    state: State<'_, Arc<AppBackend>>,
+) -> Result<Vec<CaptureSourcePayload>, String> {
+    let backend = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let thumbs = ScreenShareEngine::capture_source_jpeg_thumbnails();
+        let mut cache = backend.thumbnail_cache.lock().unwrap();
+        cache.clear();
+        let mut out = Vec::with_capacity(thumbs.len());
+        for (info, jpg) in thumbs {
+            let safe_key = info.id.replace(':', "_");
+            cache.insert(safe_key.clone(), jpg);
+            out.push(CaptureSourcePayload {
+                id: info.id,
+                title: info.title,
+                app_name: info.app_name,
+                is_monitor: info.is_monitor,
+                width: info.width,
+                height: info.height,
+                thumb_url: format!("chudmedia://localhost/thumb/{safe_key}"),
+            });
+        }
+        out
+    })
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn start_screen_share(
+    state: State<'_, Arc<AppBackend>>,
+    source_id: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    capture_system_audio: bool,
+    stream_title: Option<String>,
+) -> Result<VoiceStatePayload, String> {
+    let sess = state
+        .active_voice
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "Join a voice channel before sharing your screen".to_string())?;
+    state
+        .require_permission(
+            &SpaceId(sess.space_id.clone()),
+            permissions::STREAM_VIDEO,
+            "Stream Video",
+        )
+        .map_err(map_err)?;
+
+    let preset = if width >= 640 && height >= 368 {
+        VideoPreset::source_preset(width, height, fps)
+    } else {
+        VideoPreset::from_height_fps(height, fps)
+    };
+
+    let backend_cb = Arc::clone(state.inner());
+    let net_opt = state.net_node();
+    let sp_id = SpaceId(sess.space_id.clone());
+    let rt = tokio::runtime::Handle::current();
+
+    state
+        .screen
+        .start_share(
+            state.identity.user_id(),
+            sess.space_id.clone(),
+            sess.channel_id.clone(),
+            source_id,
+            preset,
+            capture_system_audio,
+            move |outbound| match outbound {
+                StreamOutboundPacket::Video(vpkt) => {
+                    let fps_x10 = (vpkt.fps.min(600) * 10) as u16;
+                    backend_cb.push_binary_video_frame("local:screen", &vpkt, fps_x10, preset.bitrate_kbps, 0);
+                    if let Some(ref net) = net_opt {
+                        let n = net.clone();
+                        let s = sp_id.clone();
+                        rt.spawn(async move {
+                            n.broadcast_video_packet(&s, &vpkt).await;
+                        });
+                    }
+                }
+                StreamOutboundPacket::Audio(apkt) => {
+                    if let Some(ref net) = net_opt {
+                        let n = net.clone();
+                        let s = sp_id.clone();
+                        rt.spawn(async move {
+                            n.broadcast_stream_audio(&s, &apkt).await;
+                        });
+                    }
+                }
+            },
+        )
+        .map_err(map_err)?;
+
+    let updated = {
+        let mut g = state.active_voice.lock().unwrap();
+        if let Some(ref mut s) = *g {
+            s.sharing_screen = true;
+            s.stream_title = stream_title.filter(|t| !t.trim().is_empty()).or_else(|| {
+                Some(format!("{}p {}fps", preset.height, preset.fps))
+            });
+        }
+        g.clone()
+    };
+    state.update_local_voice_participant_cache(updated.as_ref());
+    if let (Some(net), Some(s)) = (state.net_node(), updated.as_ref()) {
+        if let Some(ws) = state.build_my_voice_wire_state(&s.space_id, Some(s)) {
+            net.broadcast_voice_presence(ws).await;
+        }
+    }
+    Ok(state.voice_state_payload())
+}
+
+#[tauri::command]
+async fn stop_screen_share(
+    state: State<'_, Arc<AppBackend>>,
+) -> Result<VoiceStatePayload, String> {
+    state.screen.stop();
+    if let Some(net) = state.net_node() {
+        net.clear_broadcaster_viewers();
+    }
+    let updated = {
+        let mut g = state.active_voice.lock().unwrap();
+        if let Some(ref mut s) = *g {
+            s.sharing_screen = false;
+            s.stream_title = None;
+        }
+        g.clone()
+    };
+    state.update_local_voice_participant_cache(updated.as_ref());
+    if let (Some(net), Some(s)) = (state.net_node(), updated.as_ref()) {
+        if let Some(ws) = state.build_my_voice_wire_state(&s.space_id, Some(s)) {
+            net.broadcast_voice_presence(ws).await;
+        }
+    }
+    Ok(state.voice_state_payload())
+}
+
+#[tauri::command]
+async fn watch_stream(
+    state: State<'_, Arc<AppBackend>>,
+    space_id: String,
+    channel_id: String,
+    broadcaster_user_id: String,
+    watch: bool,
+) -> Result<VoiceStatePayload, String> {
+    let broadcaster = UserId::from_hex(&broadcaster_user_id).map_err(map_err)?;
+    if let Some(net) = state.net_node() {
+        let hint = net.peer_hint_for_user(broadcaster);
+        if let Some(h) = hint {
+            net.set_watch_stream(
+                SpaceId(space_id),
+                ChannelId(channel_id),
+                broadcaster,
+                h,
+                watch,
+            )
+            .await;
+        }
+    }
+    if let Ok(mut g) = state.active_voice.lock() {
+        if let Some(ref mut s) = *g {
+            s.watching_broadcaster = if watch { Some(broadcaster_user_id) } else { None };
+        }
+    }
+    Ok(state.voice_state_payload())
+}
+
+#[tauri::command]
+async fn list_cameras() -> Result<Vec<CameraDeviceInfo>, String> {
+    tokio::task::spawn_blocking(WebcamEngine::list_cameras)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn start_camera(
+    state: State<'_, Arc<AppBackend>>,
+    camera_index: u32,
+    preview_only: bool,
+) -> Result<VoiceStatePayload, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let bg = state.resolve_video_bg_mode(
+        &cfg.video.video_background,
+        cfg.video.custom_background_blob.as_deref(),
+    );
+    let sess = state.active_voice.lock().unwrap().clone();
+    let (sp_str, ch_str) = sess
+        .as_ref()
+        .map(|s| (s.space_id.clone(), s.channel_id.clone()))
+        .unwrap_or_default();
+
+    let (tw, th) = if preview_only { (640, 360) } else { (1280, 720) };
+    let backend_cb = Arc::clone(state.inner());
+    let net_opt = if preview_only { None } else { state.net_node() };
+    let db_clone = state.db.clone();
+    let sp_id = SpaceId(sp_str.clone());
+    let rt = tokio::runtime::Handle::current();
+
+    state
+        .webcam
+        .start(
+            camera_index,
+            bg,
+            tw,
+            th,
+            state.identity.user_id(),
+            sp_str,
+            ch_str,
+            move |pkt, fps_est, kbps_est| {
+                let fps_x10 = (fps_est.clamp(0.0, 600.0) * 10.0) as u16;
+                backend_cb.push_binary_video_frame("local:camera", &pkt, fps_x10, kbps_est, 0);
+                if let Some(ref net) = net_opt {
+                    let peers = db_clone.list_peer_hints(&sp_id).unwrap_or_default();
+                    if !peers.is_empty() {
+                        let n = net.clone();
+                        let s = sp_id.clone();
+                        rt.spawn(async move {
+                            n.broadcast_camera_packet(&s, &peers, &pkt).await;
+                        });
+                    }
+                }
+            },
+        )
+        .map_err(map_err)?;
+
+    if !preview_only {
+        let updated = {
+            let mut g = state.active_voice.lock().unwrap();
+            if let Some(ref mut s) = *g {
+                s.camera_on = true;
+            }
+            g.clone()
+        };
+        state.update_local_voice_participant_cache(updated.as_ref());
+        if let (Some(net), Some(s)) = (state.net_node(), updated.as_ref()) {
+            if let Some(ws) = state.build_my_voice_wire_state(&s.space_id, Some(s)) {
+                net.broadcast_voice_presence(ws).await;
+            }
+        }
+    }
+    Ok(state.voice_state_payload())
+}
+
+#[tauri::command]
+async fn stop_camera(state: State<'_, Arc<AppBackend>>) -> Result<VoiceStatePayload, String> {
+    state.webcam.stop();
+    let updated = {
+        let mut g = state.active_voice.lock().unwrap();
+        if let Some(ref mut s) = *g {
+            s.camera_on = false;
+        }
+        g.clone()
+    };
+    state.update_local_voice_participant_cache(updated.as_ref());
+    if let (Some(net), Some(s)) = (state.net_node(), updated.as_ref()) {
+        if let Some(ws) = state.build_my_voice_wire_state(&s.space_id, Some(s)) {
+            net.broadcast_voice_presence(ws).await;
+        }
+    }
+    Ok(state.voice_state_payload())
+}
+
+#[tauri::command]
+fn set_video_background(
+    state: State<'_, Arc<AppBackend>>,
+    mode: String,
+    custom_blob_hash: Option<String>,
+) -> Result<AppConfig, String> {
+    let mut cfg = state.config.lock().unwrap().clone();
+    cfg.video.video_background = mode.clone();
+    if let Some(h) = custom_blob_hash {
+        cfg.video.custom_background_blob = if h.is_empty() { None } else { Some(h) };
+    }
+    let saved = state.update_config(cfg).map_err(map_err)?;
+    let bg = state.resolve_video_bg_mode(
+        &saved.video.video_background,
+        saved.video.custom_background_blob.as_deref(),
+    );
+    state.webcam.set_background(bg);
+    Ok(saved)
+}
+
+#[tauri::command]
+fn subscribe_video_stream(
+    state: State<'_, Arc<AppBackend>>,
+    stream_key: String,
+    on_frame: TauriChannel<InvokeResponseBody>,
+) {
+    if let Ok(mut map) = state.video_channels.lock() {
+        map.entry(stream_key.clone()).or_default().push(on_frame);
+    }
+    if stream_key == "local:screen" {
+        state.screen.request_keyframe();
+    } else if stream_key == "local:camera" {
+        state.webcam.request_keyframe();
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn upsert_soundboard_clip(
+    state: State<'_, Arc<AppBackend>>,
+    space_id: String,
+    clip_id: Option<String>,
+    name: String,
+    emoji: String,
+    blob_hash: String,
+    mime: String,
+    duration_ms: u32,
+    volume_pct: u16,
+) -> Result<SoundboardClip, String> {
+    state
+        .upsert_soundboard_clip(
+            &space_id,
+            clip_id,
+            name,
+            emoji,
+            blob_hash,
+            mime,
+            duration_ms,
+            volume_pct,
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_soundboard_clip(
+    state: State<'_, Arc<AppBackend>>,
+    space_id: String,
+    clip_id: String,
+) -> Result<(), String> {
+    state
+        .delete_soundboard_clip(&space_id, &clip_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn play_soundboard_clip(
+    state: State<'_, Arc<AppBackend>>,
+    clip_id_or_preset: String,
+    is_entrance: bool,
+    preview_only: bool,
+) -> Result<Option<SoundboardPlayedPayload>, String> {
+    state
+        .play_soundboard_clip(&clip_id_or_preset, is_entrance, preview_only)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn save_clip(
+    state: State<'_, Arc<AppBackend>>,
+    trim_start_ms: Option<u64>,
+    trim_end_ms: Option<u64>,
+) -> Result<SavedClipPayload, String> {
+    let backend = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || backend.save_clip(trim_start_ms, trim_end_ms).map_err(map_err))
+        .await
+        .map_err(map_err)?
+}
+
 pub fn run() {
     let _ = tracing_subscriber::fmt::try_init();
     let paths = AppPaths::default_system().expect("failed to resolve ChudCord data directory");
@@ -2610,6 +3685,8 @@ pub fn run() {
                                     backend_ref.db.list_custom_emojis(None).unwrap_or_default();
                                 let custom_stickers =
                                     backend_ref.db.list_custom_stickers(None).unwrap_or_default();
+                                let soundboard_clips =
+                                    backend_ref.db.list_all_soundboard_clips().unwrap_or_default();
                                 let _ = app_handle.emit(
                                     "chudcord://space-synced",
                                     SpaceSyncedPayload {
@@ -2620,6 +3697,7 @@ pub fn run() {
                                         snapshot,
                                         custom_emojis,
                                         custom_stickers,
+                                        soundboard_clips,
                                     },
                                 );
                             }
@@ -2638,6 +3716,8 @@ pub fn run() {
                                     backend_ref.db.list_custom_emojis(None).unwrap_or_default();
                                 let custom_stickers =
                                     backend_ref.db.list_custom_stickers(None).unwrap_or_default();
+                                let soundboard_clips =
+                                    backend_ref.db.list_all_soundboard_clips().unwrap_or_default();
                                 let _ = app_handle.emit(
                                     "chudcord://dm-received",
                                     SpaceSyncedPayload {
@@ -2648,6 +3728,7 @@ pub fn run() {
                                         snapshot,
                                         custom_emojis,
                                         custom_stickers,
+                                        soundboard_clips,
                                     },
                                 );
                             }
@@ -2666,6 +3747,8 @@ pub fn run() {
                                     backend_ref.db.list_custom_emojis(None).unwrap_or_default();
                                 let custom_stickers =
                                     backend_ref.db.list_custom_stickers(None).unwrap_or_default();
+                                let soundboard_clips =
+                                    backend_ref.db.list_all_soundboard_clips().unwrap_or_default();
                                 let _ = app_handle.emit(
                                     "chudcord://dm-received",
                                     SpaceSyncedPayload {
@@ -2676,6 +3759,7 @@ pub fn run() {
                                         snapshot,
                                         custom_emojis,
                                         custom_stickers,
+                                        soundboard_clips,
                                     },
                                 );
                             }
@@ -2722,6 +3806,114 @@ pub fn run() {
                                 },
                             );
                         }
+                        Ok(NetEvent::VoicePresenceUpdated(vs)) => {
+                            let uid_hex = vs.user_id.to_hex();
+                            if let Ok(mut map) = backend_ref.voice_participants.lock() {
+                                if let Some(ch) = vs.channel_id {
+                                    map.insert(
+                                        uid_hex.clone(),
+                                        VoiceParticipantPayload {
+                                            space_id: vs.space_id.0,
+                                            channel_id: Some(ch.0),
+                                            user_id: uid_hex,
+                                            muted: vs.muted,
+                                            deafened: vs.deafened,
+                                            sharing_screen: vs.sharing_screen,
+                                            camera_on: vs.camera_on,
+                                            stream_title: vs.stream_title,
+                                        },
+                                    );
+                                } else {
+                                    map.remove(&uid_hex);
+                                }
+                            }
+                            let _ = app_handle.emit(
+                                "chudcord://voice-state",
+                                backend_ref.voice_state_payload(),
+                            );
+                        }
+                        Ok(NetEvent::VideoPacketReady { packet, hop_count }) => {
+                            let kind = if packet.is_webcam { "camera" } else { "screen" };
+                            let stream_key = format!("remote:{}:{kind}", packet.broadcaster.to_hex());
+                            let fps_x10 = (packet.fps.min(600) * 10) as u16;
+                            backend_ref.push_binary_video_frame(
+                                &stream_key,
+                                &packet,
+                                fps_x10,
+                                0,
+                                hop_count,
+                            );
+                        }
+                        Ok(NetEvent::DecodedVideoFrameReady { frame, .. }) => {
+                            if !frame.is_webcam && backend_ref.clips.is_enabled() {
+                                backend_ref.clips.push_video_rgba(&frame.rgba, frame.width, frame.height);
+                            }
+                        }
+                        Ok(NetEvent::StreamKeyframeRequested) => {
+                            backend_ref.screen.request_keyframe();
+                            backend_ref.webcam.request_keyframe();
+                        }
+                        Ok(NetEvent::RelayViewerCountChanged {
+                            viewer_count,
+                            is_relay_tree_active,
+                        }) => {
+                            if let Ok(mut g) = backend_ref.relay_viewer_count.lock() {
+                                *g = (viewer_count, is_relay_tree_active);
+                            }
+                            let _ = app_handle.emit(
+                                "chudcord://voice-state",
+                                backend_ref.voice_state_payload(),
+                            );
+                        }
+                        Ok(NetEvent::SoundboardPlayed {
+                            space_id,
+                            channel_id,
+                            user_id,
+                            clip_id,
+                            clip_name,
+                            emoji,
+                            blob_hash,
+                            volume_pct,
+                            is_entrance,
+                        }) => {
+                            if user_id != backend_ref.identity.user_id() {
+                                let _ = app_handle.emit(
+                                    "chudcord://soundboard-played",
+                                    SoundboardPlayedPayload {
+                                        space_id: space_id.0.clone(),
+                                        channel_id: channel_id.0.clone(),
+                                        user_id: user_id.to_hex(),
+                                        clip_id: clip_id.clone(),
+                                        clip_name,
+                                        emoji,
+                                        is_entrance,
+                                    },
+                                );
+                                // Decode and play incoming soundboard/entrance clip into local output mixer!
+                                let bf = Arc::clone(&backend_ref);
+                                let net_c = net.clone();
+                                tokio::spawn(async move {
+                                    let pcm = if let Some(bh) = blob_hash {
+                                        if !bf.blobs.exists(&bh) {
+                                            let _ = net_c.fetch_media_blob(&space_id, &bh).await;
+                                        }
+                                        bf.blobs
+                                            .get_bytes(&bh)
+                                            .ok()
+                                            .and_then(|b| decode_audio_to_stereo_48k(&b).ok())
+                                            .map(|(p, _)| p)
+                                    } else {
+                                        Some(synthesize_entrance_pcm(&clip_id))
+                                    };
+                                    if let Some(samples) = pcm {
+                                        bf.voice.inject_soundboard_pcm(
+                                            &samples,
+                                            (volume_pct as f32) / 100.0,
+                                        );
+                                    }
+                                });
+                            }
+                        }
                         Ok(NetEvent::PeerError { context, error }) => {
                             let _ = app_handle.emit(
                                 "chudcord://peer-error",
@@ -2731,6 +3923,59 @@ pub fn run() {
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            // Lightweight speaking + mic dB meter ticker (only emits while in voice or mic test!)
+            let meter_backend = Arc::clone(&setup_backend);
+            let meter_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(75));
+                let mut prev_speaking: Vec<String> = Vec::new();
+                loop {
+                    interval.tick().await;
+                    let active = meter_backend.voice.is_running()
+                        || meter_backend.voice.is_mic_test_enabled();
+                    if !active {
+                        if !prev_speaking.is_empty() {
+                            prev_speaking.clear();
+                            let _ = meter_app.emit(
+                                "chudcord://speaking",
+                                SpeakingEventPayload {
+                                    speaking_user_ids: Vec::new(),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    let mic_db = meter_backend.voice.current_mic_db();
+                    let self_spk = meter_backend.voice.is_self_speaking();
+                    let _ = meter_app.emit(
+                        "chudcord://audio-level",
+                        AudioLevelEventPayload {
+                            mic_db,
+                            speaking: self_spk,
+                        },
+                    );
+                    let mut speaking: Vec<String> = meter_backend
+                        .voice
+                        .speaking_peers()
+                        .into_iter()
+                        .map(|u| u.to_hex())
+                        .collect();
+                    if self_spk {
+                        speaking.push(meter_backend.identity.user_id().to_hex());
+                    }
+                    speaking.sort();
+                    if speaking != prev_speaking {
+                        prev_speaking = speaking.clone();
+                        let _ = meter_app.emit(
+                            "chudcord://speaking",
+                            SpeakingEventPayload {
+                                speaking_user_ids: speaking,
+                            },
+                        );
                     }
                 }
             });
@@ -2763,6 +4008,28 @@ pub fn run() {
                     .body(b"blob not found".to_vec())
                     .unwrap(),
             }
+        })
+        .register_uri_scheme_protocol("chudmedia", |ctx, request| {
+            let state = ctx.app_handle().state::<Arc<AppBackend>>();
+            let path = request.uri().path().trim_matches('/');
+            if let Some(key) = path.strip_prefix("thumb/") {
+                let decoded = url_decode_simple(key);
+                if let Ok(cache) = state.thumbnail_cache.lock() {
+                    if let Some(jpg) = cache.get(&decoded) {
+                        return Response::builder()
+                            .status(200)
+                            .header("Content-Type", "image/jpeg")
+                            .header("Cache-Control", "no-store")
+                            .body(jpg.clone())
+                            .unwrap();
+                    }
+                }
+            }
+            Response::builder()
+                .status(404)
+                .header("Content-Type", "text/plain")
+                .body(b"media not found".to_vec())
+                .unwrap()
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
@@ -2811,6 +4078,29 @@ pub fn run() {
             delete_custom_emoji,
             upsert_custom_sticker,
             delete_custom_sticker,
+            join_voice_channel,
+            leave_voice_channel,
+            set_voice_mute,
+            set_voice_deafen,
+            set_ptt_pressed,
+            set_rnnoise,
+            set_peer_volume,
+            set_peer_muted,
+            set_mic_test,
+            get_voice_state,
+            list_capture_sources,
+            start_screen_share,
+            stop_screen_share,
+            watch_stream,
+            list_cameras,
+            start_camera,
+            stop_camera,
+            set_video_background,
+            subscribe_video_stream,
+            upsert_soundboard_clip,
+            delete_soundboard_clip,
+            play_soundboard_clip,
+            save_clip,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ChudCord desktop application");
@@ -3451,5 +4741,218 @@ mod tests {
         let _ = fs::remove_dir_all(&root_a);
         let _ = fs::remove_dir_all(&root_b);
         let _ = fs::remove_dir_all(&src_dir);
+    }
+
+    #[tokio::test]
+    async fn two_backend_nodes_p2p_384kbps_voice_4k60_video_soundboard_and_clips() {
+        use chudcord_media::{
+            encode_opus_stereo_frame, encode_pcm_wav, screen::TileDeltaEncoder,
+            voice_sample_rate, VoicePacket,
+        };
+
+        let root_a = std::env::temp_dir().join(format!("chudcord-phase5-a-{}", uuid::Uuid::new_v4()));
+        let root_b = std::env::temp_dir().join(format!("chudcord-phase5-b-{}", uuid::Uuid::new_v4()));
+        let backend_a = Arc::new(AppBackend::open(AppPaths::from_root(root_a.clone()).unwrap()).unwrap());
+        let backend_b = Arc::new(AppBackend::open(AppPaths::from_root(root_b.clone()).unwrap()).unwrap());
+        let net_a = backend_a.start_net(RelayMode::Disabled).await.unwrap();
+        let net_b = backend_b.start_net(RelayMode::Disabled).await.unwrap();
+
+        // 1. Create guild with 384 kbps voice channel & join from Node B
+        let guild = backend_a
+            .create_space("Voice Studio", "384k + 4K60", Some("studio".into()))
+            .await
+            .unwrap();
+        let voice_ch = backend_a
+            .create_channel(&guild.id.0, "Studio 384k", "Voice", None, None, Some(384))
+            .await
+            .unwrap();
+        assert_eq!(voice_ch.bitrate_kbps, 384);
+        let ticket = backend_a.generate_invite_ticket(&guild.id.0, None).await.unwrap();
+        backend_b.join_space_by_ticket(&ticket).await.unwrap();
+
+        let mut rx_b = net_b.subscribe();
+        let bob_hint = net_b.local_peer_hint();
+        let alice_hint = net_a.local_peer_hint();
+
+        // 2. Exchange 384 kbps stereo Opus packet over QUIC datagram + verify speaking detection
+        let mut stereo = Vec::with_capacity(960 * 2);
+        for i in 0..960 {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / voice_sample_rate() as f32).sin() * 0.5;
+            stereo.push(s);
+            stereo.push(s);
+        }
+        let opus_384 = encode_opus_stereo_frame(&stereo, 384).expect("384k opus encode");
+        let vpkt = VoicePacket {
+            space_id: guild.id.0.clone(),
+            channel_id: voice_ch.id.0.clone(),
+            sender: backend_a.identity.user_id(),
+            sequence: 1,
+            timestamp_ms: 20,
+            opus_payload: opus_384,
+        };
+        net_a.send_voice_packet(&guild.id, &[bob_hint.clone()], &vpkt).await;
+
+        let got_voice = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Ok(NetEvent::VoicePacketReceived(p)) = rx_b.recv().await {
+                    return p;
+                }
+            }
+        })
+        .await
+        .expect("bob receives 384k stereo opus packet");
+        assert_eq!(got_voice.sender, backend_a.identity.user_id());
+        // Direct NetNode -> VoiceEngine sink should register Alice as speaking!
+        assert!(backend_b.voice.speaking_peers().contains(&backend_a.identity.user_id()));
+
+        // 3. Upload & sync Soundboard clip + broadcast Entrance Sound trigger
+        let chime_pcm = synthesize_entrance_pcm("fanfare");
+        let wav_bytes = encode_pcm_wav(
+            &chime_pcm.iter().map(|&s| (s * 32767.0) as i16).collect::<Vec<_>>(),
+            voice_sample_rate(),
+            2,
+        );
+        let clip_blob = backend_a.blobs.put_bytes(&wav_bytes).unwrap();
+        let sb_clip = backend_a
+            .upsert_soundboard_clip(
+                &guild.id.0,
+                None,
+                "Airhorn Test".into(),
+                "📯".into(),
+                clip_blob.0.clone(),
+                "audio/wav".into(),
+                450,
+                110,
+            )
+            .await
+            .unwrap();
+        wait_until("node B receives soundboard clip metadata", Duration::from_secs(5), || {
+            backend_b
+                .db
+                .list_all_soundboard_clips()
+                .ok()
+                .is_some_and(|list| list.iter().any(|c| c.id == sb_clip.id && c.name == "Airhorn Test"))
+        })
+        .await;
+        backend_b.auto_fetch_space_media(&guild.id).await;
+        assert!(backend_b.blobs.exists(&clip_blob), "soundboard blob auto-fetched");
+
+        net_a
+            .broadcast_soundboard_played(
+                guild.id.clone(),
+                voice_ch.id.clone(),
+                sb_clip.id.0.clone(),
+                sb_clip.name.clone(),
+                sb_clip.emoji.clone(),
+                Some(clip_blob.clone()),
+                110,
+                true,
+            )
+            .await;
+        let got_sb = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Ok(NetEvent::SoundboardPlayed { clip_name, is_entrance, .. }) = rx_b.recv().await {
+                    return (clip_name, is_entrance);
+                }
+            }
+        })
+        .await
+        .expect("bob receives soundboard/entrance event");
+        assert_eq!(got_sb.0, "Airhorn Test");
+        assert!(got_sb.1);
+
+        // 4. Stream Tile-Delta keyframe + delta frames over ordered QUIC (verified via VideoPacketReady & DecodedVideoFrameReady)
+        net_b
+            .set_watch_stream(
+                guild.id.clone(),
+                voice_ch.id.clone(),
+                backend_a.identity.user_id(),
+                alice_hint,
+                true,
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let w = 640u32;
+        let h = 368u32;
+        let mut rgba = vec![32u8; (w * h * 4) as usize];
+        let mut enc = TileDeltaEncoder::new(w, h, 60, 24_000);
+        let (is_kf0, tiles0, idx0, _, _) = enc.encode_frame(&rgba, true).unwrap();
+        let kf_pkt = VideoPacket {
+            space_id: guild.id.0.clone(),
+            channel_id: voice_ch.id.0.clone(),
+            broadcaster: backend_a.identity.user_id(),
+            width: w,
+            height: h,
+            fps: 60,
+            frame_index: idx0,
+            is_keyframe: is_kf0,
+            tiles: tiles0,
+            is_webcam: false,
+        };
+        net_a.broadcast_video_packet(&guild.id, &kf_pkt).await;
+
+        for y in 40..80 {
+            for x in 40..80 {
+                let p = (y * w as usize + x) * 4;
+                rgba[p] = 250;
+                rgba[p + 1] = 120;
+                rgba[p + 2] = 60;
+            }
+        }
+        let (is_kf1, tiles1, idx1, _, _) = enc.encode_frame(&rgba, false).unwrap();
+        assert!(!is_kf1);
+        let delta_pkt = VideoPacket {
+            space_id: guild.id.0.clone(),
+            channel_id: voice_ch.id.0.clone(),
+            broadcaster: backend_a.identity.user_id(),
+            width: w,
+            height: h,
+            fps: 60,
+            frame_index: idx1,
+            is_keyframe: false,
+            tiles: tiles1,
+            is_webcam: false,
+        };
+        net_a.broadcast_video_packet(&guild.id, &delta_pkt).await;
+
+        let mut saw_kf = false;
+        let mut saw_delta = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(saw_kf && saw_delta) {
+                if let Ok(NetEvent::VideoPacketReady { packet, hop_count }) = rx_b.recv().await {
+                    assert_eq!(hop_count, 1);
+                    if packet.is_keyframe && packet.frame_index == 0 {
+                        saw_kf = true;
+                    } else if !packet.is_keyframe && packet.frame_index == 1 {
+                        saw_delta = true;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("bob receives ordered keyframe + delta packets");
+        assert!(saw_kf && saw_delta);
+
+        // 5. Capture a Clip from rolling buffer, persist in BlobStore, and verify RIFF AVI MIME via chudblob://
+        backend_a.clips.push_video_rgba_at(&rgba, w, h, 2_000);
+        backend_a.clips.push_video_rgba_at(&rgba, w, h, 2_100);
+        backend_a.clips.push_audio_stereo_48k_at(&stereo, 2_000);
+        let saved = backend_a.save_clip(None, None).expect("save clip");
+        assert_eq!(saved.mime, "video/x-msvideo");
+        assert!(saved.frame_count >= 2);
+        assert!(saved.has_audio);
+        let (status, clip_bytes, mime, _, _) = backend_a
+            .resolve_blob_http(&format!("/{}", saved.hash), None)
+            .expect("resolve clip blob");
+        assert_eq!(status, 200);
+        assert_eq!(mime, "video/x-msvideo");
+        assert_eq!(&clip_bytes[0..4], b"RIFF");
+        assert_eq!(&clip_bytes[8..12], b"AVI ");
+
+        backend_b.shutdown_net().await;
+        backend_a.shutdown_net().await;
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
     }
 }

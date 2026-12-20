@@ -2,6 +2,7 @@ import React from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AudioLines,
+  Film,
   Headphones,
   HeadphoneOff,
   Mic,
@@ -22,42 +23,52 @@ interface UserVoiceDockProps {
   profile: UserProfile;
   muted: boolean;
   deafened: boolean;
+  selfSpeaking: boolean;
   voiceChannelName: string | null;
   voiceSpaceName: string | null;
   cameraOn: boolean;
   sharing: boolean;
   rnnoise: boolean;
   opusBitrateKbps: number;
+  soundboardOpen: boolean;
+  blobRevisions?: Record<string, number>;
   onToggleMute: () => void;
   onToggleDeafen: () => void;
   onDisconnectVoice: () => void;
+  onFocusVoiceChannel: () => void;
   onToggleCamera: () => void;
   onToggleShare: () => void;
+  onToggleSoundboard: () => void;
+  onSaveClip: () => void;
   onToggleRnnoise: () => void;
   onOpenPopout: () => void;
   onOpenSettings: () => void;
-  onToast: (msg: string) => void;
 }
 
 export const UserVoiceDock: React.FC<UserVoiceDockProps> = ({
   profile,
   muted,
   deafened,
+  selfSpeaking,
   voiceChannelName,
   voiceSpaceName,
   cameraOn,
   sharing,
   rnnoise,
   opusBitrateKbps,
+  soundboardOpen,
+  blobRevisions,
   onToggleMute,
   onToggleDeafen,
   onDisconnectVoice,
+  onFocusVoiceChannel,
   onToggleCamera,
   onToggleShare,
+  onToggleSoundboard,
+  onSaveClip,
   onToggleRnnoise,
   onOpenPopout,
   onOpenSettings,
-  onToast,
 }) => {
   return (
     <div className="floating-dock">
@@ -72,7 +83,12 @@ export const UserVoiceDock: React.FC<UserVoiceDockProps> = ({
           >
             <div className="voice-panel">
               <div className="voice-panel-top">
-                <div style={{ minWidth: 0 }}>
+                <button
+                  type="button"
+                  className="voice-status-btn"
+                  onClick={onFocusVoiceChannel}
+                  title="Open Voice Stage"
+                >
                   <div className="voice-connected-title">
                     <Signal size={14} />
                     <span>Voice Connected</span>
@@ -81,7 +97,7 @@ export const UserVoiceDock: React.FC<UserVoiceDockProps> = ({
                   <div className="voice-connected-sub">
                     {voiceChannelName} / {voiceSpaceName ?? "Guild"}
                   </div>
-                </div>
+                </button>
                 <button
                   className="dock-icon-btn danger"
                   title="Disconnect"
@@ -90,27 +106,34 @@ export const UserVoiceDock: React.FC<UserVoiceDockProps> = ({
                   <PhoneOff size={15} />
                 </button>
               </div>
-              <div className="voice-actions-row">
+              <div className="voice-actions-row-5">
                 <button
                   className={`voice-pill-btn${cameraOn ? " on" : ""}`}
-                  title="Toggle Webcam"
+                  title={cameraOn ? "Turn Off Camera" : "Turn On Camera"}
                   onClick={onToggleCamera}
                 >
                   <Video size={15} />
                 </button>
                 <button
                   className={`voice-pill-btn${sharing ? " on" : ""}`}
-                  title="Share Screen (4K60)"
+                  title={sharing ? "Stop Screen Share" : "Share Screen (Up to 4K60)"}
                   onClick={onToggleShare}
                 >
                   <MonitorUp size={15} />
                 </button>
                 <button
-                  className="voice-pill-btn"
+                  className={`voice-pill-btn${soundboardOpen ? " on" : ""}`}
                   title="Soundboard"
-                  onClick={() => onToast("Global Soundboard arrives in Phase 5!")}
+                  onClick={onToggleSoundboard}
                 >
                   <Volume2 size={15} />
+                </button>
+                <button
+                  className="voice-pill-btn"
+                  title="Save Clip (Alt+C)"
+                  onClick={onSaveClip}
+                >
+                  <Film size={15} />
                 </button>
                 <button
                   className={`voice-pill-btn${rnnoise ? " on" : ""}`}
@@ -131,8 +154,10 @@ export const UserVoiceDock: React.FC<UserVoiceDockProps> = ({
             name={profile.display_name}
             seed={profile.user_id}
             blobHash={profile.avatar_blob}
+            revision={profile.avatar_blob ? blobRevisions?.[profile.avatar_blob] : undefined}
             size={34}
             status={profile.presence}
+            speaking={selfSpeaking && !muted}
             borderColor="var(--bg-elevated)"
             decoration={profile.avatar_decoration}
           />

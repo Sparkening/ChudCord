@@ -6,6 +6,7 @@ import {
   Hash,
   MessageSquare,
   Pipette,
+  Play,
   Plus,
   Radio,
   Shield,
@@ -33,6 +34,7 @@ import {
   type GuildRole,
   type Member,
   type PollOption,
+  type SoundboardClip,
   type Space,
   type UserProfile,
 } from "../lib/types";
@@ -1003,7 +1005,7 @@ export const CreatePollModal: React.FC<CreatePollModalProps> = ({
 // =============================================================================
 // Server Settings Modal (Overview, Roles, Members, Emoji, Stickers)
 // =============================================================================
-export type ServerSettingsTab = "overview" | "roles" | "members" | "emojis" | "stickers";
+export type ServerSettingsTab = "overview" | "roles" | "members" | "emojis" | "stickers" | "soundboard";
 
 interface ServerSettingsModalProps {
   open: boolean;
@@ -1013,6 +1015,7 @@ interface ServerSettingsModalProps {
   members: Member[];
   customEmojis: CustomEmoji[];
   customStickers: CustomSticker[];
+  soundboardClips?: SoundboardClip[];
   blobRevisions?: Record<string, number>;
   profiles: Record<string, UserProfile>;
   localUserId: string;
@@ -1057,6 +1060,17 @@ interface ServerSettingsModalProps {
     animated: boolean
   ) => Promise<void>;
   onDeleteSticker: (stickerId: string) => Promise<void>;
+  onUpsertSoundboard?: (
+    clipId: string | null,
+    name: string,
+    emoji: string,
+    blobHash: string,
+    mime: string,
+    durationMs: number,
+    volumePct: number
+  ) => Promise<void>;
+  onDeleteSoundboard?: (clipId: string) => Promise<void>;
+  onPlaySoundboard?: (clipId: string) => void;
   onToast: (msg: string) => void;
 }
 
@@ -1068,6 +1082,7 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
   members,
   customEmojis,
   customStickers,
+  soundboardClips = [],
   blobRevisions,
   profiles,
   localUserId,
@@ -1083,6 +1098,9 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
   onDeleteEmoji,
   onUpsertSticker,
   onDeleteSticker,
+  onUpsertSoundboard,
+  onDeleteSoundboard,
+  onPlaySoundboard,
   onToast,
 }) => {
   const [tab, setTab] = useState<ServerSettingsTab>(initialTab);
@@ -1096,6 +1114,9 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
   const [newEmojiName, setNewEmojiName] = useState("");
   const [newStickerName, setNewStickerName] = useState("");
   const [newStickerTags, setNewStickerTags] = useState("");
+  const [newSbName, setNewSbName] = useState("");
+  const [newSbEmoji, setNewSbEmoji] = useState("🔊");
+  const [newSbVol, setNewSbVol] = useState(100);
 
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
   const [roleName, setRoleName] = useState("");
@@ -1112,6 +1133,7 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
 
   const guildEmojis = customEmojis.filter((e) => space && e.space_id === space.id);
   const guildStickers = customStickers.filter((s) => space && s.space_id === space.id);
+  const guildSounds = soundboardClips.filter((c) => space && c.space_id === space.id);
 
   useEffect(() => {
     if (!open || !space) return;
@@ -1209,6 +1231,7 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
                   { id: "members", label: "Members", icon: <Users size={16} /> },
                   { id: "emojis", label: "Emoji", icon: <Smile size={16} /> },
                   { id: "stickers", label: "Stickers", icon: <Sticker size={16} /> },
+                  { id: "soundboard", label: "Soundboard", icon: <Volume2 size={16} /> },
                 ] as const
               ).map((item) => (
                 <button
@@ -1253,7 +1276,9 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
                     ? "Members"
                     : tab === "emojis"
                     ? "Emoji"
-                    : "Stickers"}
+                    : tab === "stickers"
+                    ? "Stickers"
+                    : "Soundboard"}
                 </span>
                 <button className="titlebar-btn" onClick={onClose} title="Close (Esc)" aria-label="Close">
                   <X size={18} />
@@ -1739,6 +1764,117 @@ export const ServerSettingsModal: React.FC<ServerSettingsModalProps> = ({
                               </div>
                             );
                           })}
+                        </div>
+                      )}
+                    </motion.div>
+                  )}
+
+                  {tab === "soundboard" && (
+                    <motion.div
+                      key="srv-soundboard"
+                      className="p3-form-stack"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0, transition: { duration: 0.18, ease: EASE_FLUID } }}
+                      exit={{ opacity: 0, y: -6, transition: { duration: 0.1 } }}
+                    >
+                      <div className="settings-card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>Soundboard ({guildSounds.length})</div>
+                          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                            Upload Ogg, MP3, or WAV clips. Playable globally across any voice channel.
+                          </div>
+                        </div>
+                        {canManageExpr && onUpsertSoundboard && (
+                          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                            <input
+                              className="field-input"
+                              style={{ width: 52, textAlign: "center" }}
+                              placeholder="🔊"
+                              value={newSbEmoji}
+                              onChange={(e) => setNewSbEmoji(e.target.value)}
+                            />
+                            <input
+                              className="field-input"
+                              style={{ width: 135 }}
+                              placeholder="Sound name"
+                              value={newSbName}
+                              onChange={(e) => setNewSbName(e.target.value)}
+                            />
+                            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text-secondary)" }}>
+                              <span>{newSbVol}%</span>
+                              <input
+                                type="range"
+                                min={10}
+                                max={200}
+                                step={5}
+                                value={newSbVol}
+                                onChange={(e) => setNewSbVol(Number(e.target.value))}
+                                style={{ width: 70, accentColor: "var(--brand)" }}
+                              />
+                            </label>
+                            <button
+                              className="btn-brand"
+                              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                              onClick={async () => {
+                                const picked = await apiPickFiles(false, "audio");
+                                if (!picked[0]) return;
+                                const f = picked[0];
+                                const base = newSbName.trim() || f.filename.replace(/\.[^.]+$/, "");
+                                await onUpsertSoundboard(
+                                  null,
+                                  base,
+                                  newSbEmoji.trim() || "🔊",
+                                  f.hash,
+                                  f.mime || "audio/wav",
+                                  1000,
+                                  newSbVol
+                                );
+                                setNewSbName("");
+                                onToast(`Uploaded sound "${base}"`);
+                              }}
+                            >
+                              <Upload size={14} /> Upload Sound
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {guildSounds.length === 0 ? (
+                        <div style={{ color: "var(--text-muted)", fontSize: 13, padding: 12 }}>
+                          No soundboard clips uploaded to this server yet.
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {guildSounds.map((sc) => (
+                            <div key={sc.id} className="p4-expr-row">
+                              <div className="p4-expr-thumb" style={{ fontSize: 20 }}>
+                                {sc.emoji}
+                              </div>
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ fontWeight: 600, fontSize: 13.5 }}>{sc.name}</div>
+                                <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                                  {(sc.duration_ms / 1000).toFixed(1)}s · {sc.volume_pct}% · {sc.mime}
+                                </div>
+                              </div>
+                              <button
+                                className="btn-secondary"
+                                style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 9px", fontSize: 12 }}
+                                onClick={() => onPlaySoundboard?.(sc.id)}
+                              >
+                                <Play size={12} /> Play
+                              </button>
+                              {canManageExpr && onDeleteSoundboard && (
+                                <button
+                                  className="btn-danger"
+                                  style={{ padding: "5px 8px" }}
+                                  onClick={() => void onDeleteSoundboard(sc.id)}
+                                  title="Delete Sound"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              )}
+                            </div>
+                          ))}
                         </div>
                       )}
                     </motion.div>

@@ -11,6 +11,7 @@ fast_image_resize.workspace = true
 image.workspace = true
 jpeg-encoder.workspace = true
 nnnoiseless.workspace = true
+nokhwa.workspace = true
 rayon.workspace = true
 rodio.workspace = true
 rusty-opus.workspace = true

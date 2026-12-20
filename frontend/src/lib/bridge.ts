@@ -1,11 +1,15 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel as TauriChannel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   PERMISSIONS,
   type AppConfig,
   type AttachmentRef,
+  type AudioDevicesList,
+  type AudioLevelEvent,
   type BlobProgressEvent,
   type BootstrapState,
+  type CameraDeviceInfo,
+  type CaptureSourceInfo,
   type Channel,
   type ChannelKind,
   type ChatMessage,
@@ -15,6 +19,9 @@ import {
   type Poll,
   type PollOption,
   type PresenceEventPayload,
+  type SavedClipInfo,
+  type SoundboardClip,
+  type SoundboardPlayedEvent,
   type Space,
   type SpaceMemberProfile,
   type SpaceSnapshot,
@@ -22,6 +29,7 @@ import {
   type StagedAttachment,
   type TypingEventPayload,
   type UserProfile,
+  type VoiceStatePayload,
 } from "./types";
 
 export function isTauri(): boolean {
@@ -701,11 +709,13 @@ function buildBrowserPreviewState(): {
       output_device: "Default Headphones (WASAPI)",
       input_volume: 1.0,
       output_volume: 1.0,
+      stream_volume: 0.85,
       vad_threshold_db: -42,
       push_to_talk: false,
       rnnoise_enabled: true,
       opus_bitrate_kbps: 384,
       entrance_sound: "chime",
+      server_entrance_sounds: {},
     },
     video: {
       preferred_height: 2160,
@@ -713,8 +723,18 @@ function buildBrowserPreviewState(): {
       hardware_encoding: true,
       capture_system_audio: true,
       video_background: "blur",
+      custom_background_blob: null,
+      preferred_camera_index: 0,
       clips_enabled: true,
       clip_buffer_secs: 60,
+    },
+    keybinds: {
+      toggle_mute: "Ctrl+Shift+M",
+      toggle_deafen: "Ctrl+Shift+D",
+      push_to_talk: "Mouse4",
+      quick_switcher: "Ctrl+K",
+      search_messages: "Ctrl+F",
+      save_clip: "Alt+C",
     },
     general: {
       minimize_to_tray: true,
@@ -769,6 +789,15 @@ function buildBrowserPreviewState(): {
     { id: "cs-4", space_id: "sp-rust", name: "Zero Lag", description: "4K60 SIMD frames", tags: "stream,4k", blob_hash: mkEmojiSvg("#8b5cf6", "#ec4899", "📺", false), mime: "image/png", animated: false, created_by: me, created_at_ms: now - 86400000 },
   ];
 
+  const soundboard_clips: SoundboardClip[] = [
+    { id: "sb-1", space_id: "sp-hq", name: "Quic Horn", emoji: "📯", blob_hash: "preview-sb-horn", mime: "audio/wav", duration_ms: 820, volume_pct: 100, created_by: me, created_at_ms: now - 86400000 * 3 },
+    { id: "sb-2", space_id: "sp-hq", name: "Nice Shot", emoji: "🎯", blob_hash: "preview-sb-nice", mime: "audio/ogg", duration_ms: 640, volume_pct: 95, created_by: fynn, created_at_ms: now - 86400000 * 2 },
+    { id: "sb-3", space_id: "sp-hq", name: "Vine Boom", emoji: "💥", blob_hash: "preview-sb-boom", mime: "audio/mpeg", duration_ms: 1120, volume_pct: 110, created_by: kotti, created_at_ms: now - 86400000 * 2 },
+    { id: "sb-4", space_id: "sp-rust", name: "Crab Rave", emoji: "🦀", blob_hash: "preview-sb-crab", mime: "audio/ogg", duration_ms: 1850, volume_pct: 90, created_by: fynn, created_at_ms: now - 86400000 },
+    { id: "sb-5", space_id: "sp-rust", name: "Zero Lag", emoji: "⚡", blob_hash: "preview-sb-zap", mime: "audio/wav", duration_ms: 520, volume_pct: 100, created_by: me, created_at_ms: now - 86400000 },
+    { id: "sb-6", space_id: "sp-dino", name: "GG EZ", emoji: "🏆", blob_hash: "preview-sb-gg", mime: "audio/wav", duration_ms: 710, volume_pct: 100, created_by: snazzy, created_at_ms: now - 3600000 * 6 },
+  ];
+
   return {
     bootstrap: {
       user_id: me,
@@ -788,6 +817,7 @@ function buildBrowserPreviewState(): {
       profiles,
       custom_emojis,
       custom_stickers,
+      soundboard_clips,
       active_transfers: [],
     },
     snapshots,
@@ -1556,12 +1586,12 @@ export async function apiSyncNow(): Promise<void> {
 
 export async function apiPickFiles(
   multiple: boolean,
-  filterKind?: "image" | "all"
+  filterKind?: "image" | "audio" | "all"
 ): Promise<StagedAttachment[]> {
   if (isTauri()) {
     return invoke<StagedAttachment[]>("pick_files_for_upload", {
       multiple,
-      filterKind: filterKind === "image" ? "image" : null,
+      filterKind: filterKind === "image" || filterKind === "audio" ? filterKind : null,
     });
   }
   // Browser preview fallback using a transient file input (never persists to localStorage).
@@ -1570,6 +1600,7 @@ export async function apiPickFiles(
     input.type = "file";
     input.multiple = multiple;
     if (filterKind === "image") input.accept = "image/png,image/gif,image/webp,image/jpeg,image/apng";
+    else if (filterKind === "audio") input.accept = "audio/ogg,audio/mpeg,audio/wav,audio/flac";
     input.onchange = async () => {
       const files = Array.from(input.files ?? []);
       const out: StagedAttachment[] = [];
@@ -1768,6 +1799,326 @@ export async function apiDeleteCustomSticker(spaceId: string, stickerId: string)
   );
 }
 
+// =============================================================================
+// Phase 5: Voice (384 kbps Opus), 4K60 Screen Share, Webcam, Clips & Soundboard
+// =============================================================================
+
+export async function apiListAudioDevices(): Promise<AudioDevicesList> {
+  if (isTauri()) return invoke<AudioDevicesList>("list_audio_devices");
+  return {
+    inputs: [
+      { id: "default-in", name: "Default Microphone (WASAPI)", is_default: true },
+      { id: "in-1", name: "HyperX QuadCast S", is_default: false },
+    ],
+    outputs: [
+      { id: "default-out", name: "Default Headphones (WASAPI)", is_default: true },
+      { id: "out-1", name: "Focusrite Scarlett 2i2", is_default: false },
+    ],
+  };
+}
+
+export async function apiJoinVoiceChannel(spaceId: string, channelId: string): Promise<VoiceStatePayload> {
+  if (isTauri()) return invoke<VoiceStatePayload>("join_voice_channel", { spaceId, channelId });
+  const store = getPreviewStore();
+  const me = store.bootstrap.user_id;
+  return {
+    session: {
+      space_id: spaceId,
+      channel_id: channelId,
+      muted: false,
+      deafened: false,
+      sharing_screen: false,
+      camera_on: false,
+      stream_title: null,
+      watching_broadcaster: "ed25519-fynn",
+    },
+    participants: [
+      { space_id: spaceId, channel_id: channelId, user_id: me, muted: false, deafened: false, sharing_screen: false, camera_on: false, stream_title: null },
+      { space_id: spaceId, channel_id: channelId, user_id: "ed25519-fynn", muted: false, deafened: false, sharing_screen: true, camera_on: false, stream_title: "Rust 4K60 Benchmark" },
+      { space_id: spaceId, channel_id: channelId, user_id: "ed25519-kotti", muted: false, deafened: false, sharing_screen: false, camera_on: true, stream_title: null },
+      { space_id: spaceId, channel_id: channelId, user_id: "ed25519-snazzy", muted: true, deafened: false, sharing_screen: false, camera_on: false, stream_title: null },
+    ],
+    speaking_user_ids: [me, "ed25519-fynn"],
+    relay_viewer_count: 3,
+    is_relay_tree_active: false,
+    device_warning: null,
+  };
+}
+
+export async function apiLeaveVoiceChannel(): Promise<VoiceStatePayload> {
+  if (isTauri()) return invoke<VoiceStatePayload>("leave_voice_channel");
+  return {
+    session: null,
+    participants: [],
+    speaking_user_ids: [],
+    relay_viewer_count: 0,
+    is_relay_tree_active: false,
+    device_warning: null,
+  };
+}
+
+export async function apiSetVoiceMute(muted: boolean): Promise<VoiceStatePayload> {
+  if (isTauri()) return invoke<VoiceStatePayload>("set_voice_mute", { muted });
+  return { session: null, participants: [], speaking_user_ids: [], relay_viewer_count: 0, is_relay_tree_active: false, device_warning: null };
+}
+
+export async function apiSetVoiceDeafen(deafened: boolean): Promise<VoiceStatePayload> {
+  if (isTauri()) return invoke<VoiceStatePayload>("set_voice_deafen", { deafened });
+  return { session: null, participants: [], speaking_user_ids: [], relay_viewer_count: 0, is_relay_tree_active: false, device_warning: null };
+}
+
+export async function apiSetPttPressed(pressed: boolean): Promise<void> {
+  if (isTauri()) return invoke("set_ptt_pressed", { pressed });
+}
+
+export async function apiSetRnnoise(enabled: boolean): Promise<void> {
+  if (isTauri()) return invoke("set_rnnoise", { enabled });
+}
+
+export async function apiSetPeerVolume(userId: string, gain: number): Promise<void> {
+  if (isTauri()) return invoke("set_peer_volume", { userId, gain });
+}
+
+export async function apiSetPeerMuted(userId: string, muted: boolean): Promise<void> {
+  if (isTauri()) return invoke("set_peer_muted", { userId, muted });
+}
+
+export async function apiSetMicTest(enabled: boolean): Promise<void> {
+  if (isTauri()) return invoke("set_mic_test", { enabled });
+}
+
+export async function apiGetVoiceState(): Promise<VoiceStatePayload> {
+  if (isTauri()) return invoke<VoiceStatePayload>("get_voice_state");
+  return { session: null, participants: [], speaking_user_ids: [], relay_viewer_count: 0, is_relay_tree_active: false, device_warning: null };
+}
+
+export async function apiListCaptureSources(): Promise<CaptureSourceInfo[]> {
+  if (isTauri()) return invoke<CaptureSourceInfo[]>("list_capture_sources");
+  const svgThumb = (bg1: string, bg2: string, title: string, sub: string) =>
+    "data:image/svg+xml;utf8," +
+    encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bg1}"/><stop offset="100%" stop-color="${bg2}"/></linearGradient></defs><rect width="320" height="180" fill="url(#g)"/><rect x="16" y="16" width="288" height="148" rx="8" fill="rgba(0,0,0,0.34)" stroke="rgba(255,255,255,0.22)"/><text x="160" y="88" text-anchor="middle" fill="#fff" font-family="Inter,sans-serif" font-size="16" font-weight="700">${title}</text><text x="160" y="112" text-anchor="middle" fill="rgba(255,255,255,0.8)" font-family="monospace" font-size="12">${sub}</text></svg>`
+    );
+  return [
+    { id: "monitor:0", title: "Display 1 (Primary)", app_name: "3840×2160", is_monitor: true, width: 3840, height: 2160, thumb_url: svgThumb("#3b82f6", "#6366f1", "Primary Display", "3840×2160 · DXGI") },
+    { id: "monitor:1", title: "Display 2", app_name: "2560×1440", is_monitor: true, width: 2560, height: 1440, thumb_url: svgThumb("#0f172a", "#334155", "Secondary Display", "2560×1440 · DXGI") },
+    { id: "window:101", title: "VS Code — chudcord-media", app_name: "Code.exe", is_monitor: false, width: 1920, height: 1080, thumb_url: svgThumb("#1e1b4b", "#5865f2", "VS Code", "1920×1080") },
+    { id: "window:102", title: "HELLDIVERS™ 2", app_name: "helldivers2.exe", is_monitor: false, width: 2560, height: 1440, thumb_url: svgThumb("#7c2d12", "#f59e0b", "HELLDIVERS 2", "2560×1440") },
+  ];
+}
+
+export async function apiStartScreenShare(
+  sourceId: string,
+  width: number,
+  height: number,
+  fps: number,
+  captureSystemAudio: boolean,
+  streamTitle?: string | null
+): Promise<VoiceStatePayload> {
+  if (isTauri()) {
+    return invoke<VoiceStatePayload>("start_screen_share", {
+      sourceId,
+      width,
+      height,
+      fps,
+      captureSystemAudio,
+      streamTitle: streamTitle ?? null,
+    });
+  }
+  return { session: null, participants: [], speaking_user_ids: [], relay_viewer_count: 0, is_relay_tree_active: false, device_warning: null };
+}
+
+export async function apiStopScreenShare(): Promise<VoiceStatePayload> {
+  if (isTauri()) return invoke<VoiceStatePayload>("stop_screen_share");
+  return { session: null, participants: [], speaking_user_ids: [], relay_viewer_count: 0, is_relay_tree_active: false, device_warning: null };
+}
+
+export async function apiWatchStream(
+  spaceId: string,
+  channelId: string,
+  broadcasterUserId: string,
+  watch: boolean
+): Promise<VoiceStatePayload> {
+  if (isTauri()) {
+    return invoke<VoiceStatePayload>("watch_stream", {
+      spaceId,
+      channelId,
+      broadcasterUserId,
+      watch,
+    });
+  }
+  return { session: null, participants: [], speaking_user_ids: [], relay_viewer_count: 0, is_relay_tree_active: false, device_warning: null };
+}
+
+export async function apiListCameras(): Promise<CameraDeviceInfo[]> {
+  if (isTauri()) return invoke<CameraDeviceInfo[]>("list_cameras");
+  return [
+    { index: 0, name: "Logitech Brio 4K Stream Edition", description: "MSMF Native Camera" },
+    { index: 1, name: "Virtual Studio Camera", description: "DirectShow / MSMF" },
+  ];
+}
+
+export async function apiStartCamera(cameraIndex: number, previewOnly: boolean): Promise<VoiceStatePayload> {
+  if (isTauri()) return invoke<VoiceStatePayload>("start_camera", { cameraIndex, previewOnly });
+  return { session: null, participants: [], speaking_user_ids: [], relay_viewer_count: 0, is_relay_tree_active: false, device_warning: null };
+}
+
+export async function apiStopCamera(): Promise<VoiceStatePayload> {
+  if (isTauri()) return invoke<VoiceStatePayload>("stop_camera");
+  return { session: null, participants: [], speaking_user_ids: [], relay_viewer_count: 0, is_relay_tree_active: false, device_warning: null };
+}
+
+export async function apiSetVideoBackground(mode: string, customBlobHash?: string | null): Promise<AppConfig> {
+  if (isTauri()) {
+    return invoke<AppConfig>("set_video_background", {
+      mode,
+      customBlobHash: customBlobHash ?? null,
+    });
+  }
+  const store = getPreviewStore();
+  store.bootstrap.config.video.video_background = mode;
+  if (customBlobHash !== undefined) {
+    store.bootstrap.config.video.custom_background_blob = customBlobHash || null;
+  }
+  return structuredClone(store.bootstrap.config);
+}
+
+export async function apiSubscribeVideoStream(
+  streamKey: string,
+  onBinaryFrame: (buf: ArrayBuffer) => void
+): Promise<void> {
+  if (!isTauri()) return;
+  const ch = new TauriChannel<ArrayBuffer>();
+  ch.onmessage = (msg) => {
+    if (msg instanceof ArrayBuffer) {
+      onBinaryFrame(msg);
+    } else if (ArrayBuffer.isView(msg)) {
+      const view = msg as ArrayBufferView;
+      const copy = new Uint8Array(view.byteLength);
+      copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+      onBinaryFrame(copy.buffer);
+    }
+  };
+  await invoke("subscribe_video_stream", { streamKey, onFrame: ch });
+}
+
+export async function apiUpsertSoundboardClip(
+  spaceId: string,
+  clipId: string | null,
+  name: string,
+  emoji: string,
+  blobHash: string,
+  mime: string,
+  durationMs: number,
+  volumePct: number
+): Promise<SoundboardClip> {
+  if (isTauri()) {
+    return invoke<SoundboardClip>("upsert_soundboard_clip", {
+      spaceId,
+      clipId,
+      name,
+      emoji,
+      blobHash,
+      mime,
+      durationMs,
+      volumePct,
+    });
+  }
+  const store = getPreviewStore();
+  const list = (store.bootstrap.soundboard_clips ??= []);
+  const item: SoundboardClip = {
+    id: clipId || `sb-${Date.now()}`,
+    space_id: spaceId,
+    name: name.trim(),
+    emoji: emoji.trim() || "🔊",
+    blob_hash: blobHash,
+    mime,
+    duration_ms: durationMs,
+    volume_pct: volumePct,
+    created_by: store.bootstrap.user_id,
+    created_at_ms: Date.now(),
+  };
+  const idx = clipId ? list.findIndex((c) => c.id === clipId) : -1;
+  if (idx >= 0) list[idx] = item;
+  else list.push(item);
+  return structuredClone(item);
+}
+
+export async function apiDeleteSoundboardClip(spaceId: string, clipId: string): Promise<void> {
+  if (isTauri()) return invoke("delete_soundboard_clip", { spaceId, clipId });
+  const store = getPreviewStore();
+  store.bootstrap.soundboard_clips = (store.bootstrap.soundboard_clips ?? []).filter((c) => c.id !== clipId);
+}
+
+export async function apiPlaySoundboardClip(
+  clipIdOrPreset: string,
+  isEntrance: boolean,
+  previewOnly: boolean
+): Promise<SoundboardPlayedEvent | null> {
+  if (isTauri()) {
+    return invoke<SoundboardPlayedEvent | null>("play_soundboard_clip", {
+      clipIdOrPreset,
+      isEntrance,
+      previewOnly,
+    });
+  }
+  // Short gentle WebAudio synth chime in browser preview mode (!isTauri())
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(clipIdOrPreset.includes("fanfare") ? 587 : 523, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(clipIdOrPreset.includes("boom") ? 110 : 784, ctx.currentTime + 0.16);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.24);
+    }
+  } catch {
+    // ignore autoplay restriction
+  }
+  const store = getPreviewStore();
+  const clip = (store.bootstrap.soundboard_clips ?? []).find((c) => c.id === clipIdOrPreset);
+  if (previewOnly) return null;
+  return {
+    space_id: "sp-hq",
+    channel_id: "c-lounge",
+    user_id: store.bootstrap.user_id,
+    clip_id: clipIdOrPreset,
+    clip_name: clip?.name ?? clipIdOrPreset,
+    emoji: clip?.emoji ?? "🔔",
+    is_entrance: isEntrance,
+  };
+}
+
+export async function apiSaveClip(
+  trimStartMs?: number | null,
+  trimEndMs?: number | null
+): Promise<SavedClipInfo> {
+  if (isTauri()) {
+    return invoke<SavedClipInfo>("save_clip", {
+      trimStartMs: trimStartMs ?? null,
+      trimEndMs: trimEndMs ?? null,
+    });
+  }
+  return {
+    hash: `preview-clip-${Date.now()}`,
+    filename: `chudcord-clip-${new Date().toISOString().slice(11, 19).replace(/:/g, "")}.avi`,
+    mime: "video/x-msvideo",
+    size_bytes: 18_420_000,
+    duration_ms: Math.max(2000, (trimEndMs ?? 15000) - (trimStartMs ?? 0)),
+    width: 1280,
+    height: 720,
+    frame_count: 225,
+    has_audio: true,
+  };
+}
+
 export interface BackendEventHandlers {
   onNodeOnline?: (payload: { endpoint_id: string; relay_url: string | null }) => void;
   onSpaceSynced?: (payload: SpaceSyncedPayload) => void;
@@ -1779,6 +2130,10 @@ export interface BackendEventHandlers {
   onBlobProgress?: (payload: BlobProgressEvent) => void;
   onFilesDropped?: (paths: string[]) => void;
   onFilesDragHover?: (hovering: boolean) => void;
+  onVoiceState?: (payload: VoiceStatePayload) => void;
+  onSpeaking?: (payload: { speaking_user_ids: string[] }) => void;
+  onAudioLevel?: (payload: AudioLevelEvent) => void;
+  onSoundboardPlayed?: (payload: SoundboardPlayedEvent) => void;
 }
 
 export function subscribeToBackendEvents(handlers: BackendEventHandlers): () => void {
@@ -1813,6 +2168,18 @@ export function subscribeToBackendEvents(handlers: BackendEventHandlers): () => 
   }
   if (handlers.onFilesDragHover) {
     listeners.push(listen("chudcord://files-drag-hover", (e) => handlers.onFilesDragHover?.(e.payload as boolean)));
+  }
+  if (handlers.onVoiceState) {
+    listeners.push(listen("chudcord://voice-state", (e) => handlers.onVoiceState?.(e.payload as VoiceStatePayload)));
+  }
+  if (handlers.onSpeaking) {
+    listeners.push(listen("chudcord://speaking", (e) => handlers.onSpeaking?.(e.payload as { speaking_user_ids: string[] })));
+  }
+  if (handlers.onAudioLevel) {
+    listeners.push(listen("chudcord://audio-level", (e) => handlers.onAudioLevel?.(e.payload as AudioLevelEvent)));
+  }
+  if (handlers.onSoundboardPlayed) {
+    listeners.push(listen("chudcord://soundboard-played", (e) => handlers.onSoundboardPlayed?.(e.payload as SoundboardPlayedEvent)));
   }
   return () => {
     for (const p of listeners) {

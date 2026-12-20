@@ -2242,6 +2242,47 @@ impl Database {
         Ok(out)
     }
 
+    pub fn list_all_soundboard_clips(&self) -> StorageResult<Vec<SoundboardClip>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT clip_id, space_id, name, emoji, blob_hash, mime, duration_ms, volume_pct, created_by, created_at_ms
+             FROM soundboard_clips ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)? as u32,
+                r.get::<_, i64>(7)? as u16,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, sp, name, emoji, blob_hash, mime, duration_ms, volume_pct, created_by_hex, created_at_ms) = row?;
+            if let Ok(created_by) = UserId::from_hex(&created_by_hex) {
+                out.push(SoundboardClip {
+                    id: SoundboardClipId(id),
+                    space_id: SpaceId(sp),
+                    name,
+                    emoji,
+                    blob_hash: BlobHash(blob_hash),
+                    mime,
+                    duration_ms,
+                    volume_pct,
+                    created_by,
+                    created_at_ms,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_polls(&self, channel_id: &ChannelId) -> StorageResult<Vec<Poll>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

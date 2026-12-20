@@ -94,10 +94,26 @@ pub enum NetEvent {
     },
     VoicePresenceUpdated(VoiceParticipantState),
     VoicePacketReceived(VoicePacket),
+    /// Raw compressed Tile-Delta packet received directly from QUIC (forwarded binary to WebView!).
+    VideoPacketReady {
+        packet: VideoPacket,
+        hop_count: u8,
+    },
     /// Decoded on a dedicated background worker thread (`Arc<Vec<u8>>`), NEVER blocking the UI thread!
     DecodedVideoFrameReady {
         frame: DecodedVideoFrame,
         hop_count: u8,
+    },
+    SoundboardPlayed {
+        space_id: SpaceId,
+        channel_id: ChannelId,
+        user_id: UserId,
+        clip_id: String,
+        clip_name: String,
+        emoji: String,
+        blob_hash: Option<BlobHash>,
+        volume_pct: u16,
+        is_entrance: bool,
     },
     StreamKeyframeRequested,
     RelayViewerCountChanged {
@@ -141,8 +157,8 @@ pub struct NetNode {
     relay_only_ip_privacy: Arc<RwLock<bool>>,
     events_tx: broadcast::Sender<NetEvent>,
     peer_conns: Arc<AsyncMutex<HashMap<String, iroh::endpoint::Connection>>>,
-    /// Persistent ordered video sender channels keyed by `(peer_endpoint_id, space_id, hop_count)`.
-    video_senders: Arc<Mutex<HashMap<(String, String, u8), mpsc::Sender<EncryptedEnvelope>>>>,
+    /// Persistent ordered video sender channels keyed by `(peer_endpoint_id, space_id, hop_count, is_webcam)`.
+    video_senders: Arc<Mutex<HashMap<(String, String, u8, bool), mpsc::Sender<EncryptedEnvelope>>>>,
     broadcaster_tree: Arc<Mutex<RelayTreeManager>>,
     tier1_forward_targets: Arc<Mutex<HashMap<(SpaceId, UserId), Vec<PeerHint>>>>,
     video_decode_tx: mpsc::Sender<DecodeJob>,
@@ -223,10 +239,10 @@ impl NetNode {
         std::thread::Builder::new()
             .name("chudcord-video-decoder".into())
             .spawn(move || {
-                let mut decoders: HashMap<UserId, TileVideoDecoder> = HashMap::new();
+                let mut decoders: HashMap<(UserId, bool), TileVideoDecoder> = HashMap::new();
                 while let Some(job) = video_decode_rx.blocking_recv() {
                     let dec = decoders
-                        .entry(job.packet.broadcaster)
+                        .entry((job.packet.broadcaster, job.packet.is_webcam))
                         .or_insert_with(TileVideoDecoder::new);
                     match dec.decode_packet(&job.packet) {
                         Ok(frame) => {
@@ -540,6 +556,7 @@ impl NetNode {
                     muted: false,
                     deafened: false,
                     sharing_screen: false,
+                    camera_on: false,
                     stream_title: None,
                     peer_hint: hint,
                 },
@@ -655,7 +672,60 @@ impl NetNode {
         let Ok(env) = key.encrypt(&pt) else {
             return;
         };
-        self.enqueue_ordered_video(&targets, space_id, packet.broadcaster, 1, env);
+        self.enqueue_ordered_video(&targets, space_id, packet.broadcaster, 1, false, env);
+    }
+
+    /// Broadcast a webcam video packet over persistent ordered QUIC streams to voice peers.
+    pub async fn broadcast_camera_packet(
+        &self,
+        space_id: &SpaceId,
+        peers: &[PeerHint],
+        packet: &VideoPacket,
+    ) {
+        if peers.is_empty() {
+            return;
+        }
+        let Ok(Some(key)) = self.db.get_latest_space_key(space_id) else {
+            return;
+        };
+        let Ok(pt) = postcard::to_stdvec(packet) else {
+            return;
+        };
+        let Ok(env) = key.encrypt(&pt) else {
+            return;
+        };
+        self.enqueue_ordered_video(peers, space_id, packet.broadcaster, 1, true, env);
+    }
+
+    /// Notify voice peers that a soundboard clip or personalized entrance sound was played.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn broadcast_soundboard_played(
+        &self,
+        space_id: SpaceId,
+        channel_id: ChannelId,
+        clip_id: String,
+        clip_name: String,
+        emoji: String,
+        blob_hash: Option<BlobHash>,
+        volume_pct: u16,
+        is_entrance: bool,
+    ) {
+        let hints = self.db.list_peer_hints(&space_id).unwrap_or_default();
+        self.send_uni_to_peers(
+            &hints,
+            WireRequest::SoundboardPlayed {
+                space_id,
+                channel_id,
+                user_id: self.identity.user_id(),
+                clip_id,
+                clip_name,
+                emoji,
+                blob_hash,
+                volume_pct,
+                is_entrance,
+            },
+        )
+        .await;
     }
 
     /// Enqueue an encrypted video frame onto each viewer's dedicated ordered QUIC stream worker.
@@ -667,6 +737,7 @@ impl NetNode {
         space_id: &SpaceId,
         broadcaster: UserId,
         hop_count: u8,
+        is_webcam: bool,
         envelope: EncryptedEnvelope,
     ) {
         let my_id = self.endpoint_id_string();
@@ -674,7 +745,7 @@ impl NetNode {
             if peer.endpoint_id == my_id {
                 continue;
             }
-            let key = (peer.endpoint_id.clone(), space_id.0.clone(), hop_count);
+            let key = (peer.endpoint_id.clone(), space_id.0.clone(), hop_count, is_webcam);
             let tx = {
                 let mut map = self.video_senders.lock().unwrap();
                 if let Some(existing) = map.get(&key) {
@@ -695,6 +766,7 @@ impl NetNode {
                         space_id.clone(),
                         broadcaster,
                         hop_count,
+                        is_webcam,
                         key,
                         rx,
                     );
@@ -709,13 +781,15 @@ impl NetNode {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_ordered_video_worker(
         &self,
         peer: PeerHint,
         space_id: SpaceId,
         broadcaster: UserId,
         hop_count: u8,
-        map_key: (String, String, u8),
+        is_webcam: bool,
+        map_key: (String, String, u8, bool),
         mut rx: mpsc::Receiver<EncryptedEnvelope>,
     ) {
         let node = self.clone();
@@ -736,6 +810,7 @@ impl NetNode {
                 space_id,
                 broadcaster,
                 hop_count,
+                is_webcam,
             };
             if write_frame(&mut send, &init).await.is_err() {
                 if let Ok(mut map) = node.video_senders.lock() {
@@ -1674,12 +1749,14 @@ impl NetNode {
                             space_id,
                             broadcaster,
                             hop_count,
+                            is_webcam,
                         } = req
                         {
                             n.handle_incoming_ordered_video_stream(
                                 space_id,
                                 broadcaster,
                                 hop_count,
+                                is_webcam,
                                 &mut recv,
                             )
                             .await;
@@ -1712,11 +1789,12 @@ impl NetNode {
         space_id: SpaceId,
         broadcaster: UserId,
         hop_count: u8,
+        is_webcam: bool,
         recv: &mut iroh::endpoint::RecvStream,
     ) {
         while let Ok(vframe) = read_frame::<_, VideoStreamFrame>(recv).await {
             // 1. If we are a Tier-1 relay node for this stream, forward immediately onto ordered Tier-2 streams!
-            if hop_count == 1 {
+            if hop_count == 1 && !is_webcam {
                 let children = self
                     .tier1_forward_targets
                     .lock()
@@ -1729,15 +1807,21 @@ impl NetNode {
                         &space_id,
                         broadcaster,
                         2,
+                        false,
                         vframe.envelope.clone(),
                     );
                 }
             }
 
-            // 2. Decrypt and dispatch to our dedicated background multi-core video decoder thread!
+            // 2. Decrypt and emit raw compressed packet for zero-base64 WebView streaming + background decode (Clips).
             if let Ok(Some(key)) = self.db.get_space_key(&space_id, vframe.envelope.epoch) {
                 if let Ok(pt) = key.decrypt(&vframe.envelope) {
-                    if let Ok(packet) = postcard::from_bytes::<VideoPacket>(&pt) {
+                    if let Ok(mut packet) = postcard::from_bytes::<VideoPacket>(&pt) {
+                        packet.is_webcam = packet.is_webcam || is_webcam;
+                        let _ = self.events_tx.send(NetEvent::VideoPacketReady {
+                            packet: packet.clone(),
+                            hop_count,
+                        });
                         let broadcaster_hint = self.peer_hint_for_user(broadcaster);
                         let _ = self.video_decode_tx.try_send(DecodeJob {
                             space_id: space_id.clone(),
@@ -1940,7 +2024,7 @@ impl NetNode {
                         tree.add_viewer(viewer_hint.clone())
                     } else {
                         if let Ok(mut senders) = self.video_senders.lock() {
-                            senders.remove(&(viewer_hint.endpoint_id.clone(), space_id.0.clone(), 1));
+                            senders.remove(&(viewer_hint.endpoint_id.clone(), space_id.0.clone(), 1, false));
                         }
                         tree.remove_viewer(&viewer_hint.endpoint_id)
                     };
@@ -2020,6 +2104,29 @@ impl NetNode {
                         }
                     }
                 }
+            }
+            WireRequest::SoundboardPlayed {
+                space_id,
+                channel_id,
+                user_id,
+                clip_id,
+                clip_name,
+                emoji,
+                blob_hash,
+                volume_pct,
+                is_entrance,
+            } => {
+                let _ = self.events_tx.send(NetEvent::SoundboardPlayed {
+                    space_id,
+                    channel_id,
+                    user_id,
+                    clip_id,
+                    clip_name,
+                    emoji,
+                    blob_hash,
+                    volume_pct,
+                    is_entrance,
+                });
             }
             WireRequest::VoiceFallback { space_id, envelope } => {
                 self.handle_voice_envelope(&space_id, &envelope);
@@ -2326,6 +2433,7 @@ mod tests {
                 h: 64,
                 jpeg_bytes: jpg,
             }],
+            is_webcam: false,
         };
         node_a.broadcast_video_packet(&space_id, &vpkt).await;
 

@@ -43,6 +43,10 @@ fn default_opus_bitrate() -> u32 {
     384
 }
 
+fn default_stream_volume() -> f32 {
+    0.85
+}
+
 fn default_video_bg() -> String {
     "none".into()
 }
@@ -51,12 +55,18 @@ fn default_clip_buffer_secs() -> u32 {
     60
 }
 
+fn default_save_clip_keybind() -> String {
+    "Alt+C".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioConfig {
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     pub input_volume: f32,
     pub output_volume: f32,
+    #[serde(default = "default_stream_volume")]
+    pub stream_volume: f32,
     pub vad_threshold_db: f32,
     pub push_to_talk: bool,
     pub rnnoise_enabled: bool,
@@ -64,6 +74,8 @@ pub struct AudioConfig {
     pub opus_bitrate_kbps: u32,
     #[serde(default)]
     pub entrance_sound: Option<String>,
+    #[serde(default)]
+    pub server_entrance_sounds: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for AudioConfig {
@@ -73,11 +85,13 @@ impl Default for AudioConfig {
             output_device: None,
             input_volume: 1.0,
             output_volume: 1.0,
+            stream_volume: 0.85,
             vad_threshold_db: -42.0,
             push_to_talk: false,
             rnnoise_enabled: true,
             opus_bitrate_kbps: 384,
             entrance_sound: None,
+            server_entrance_sounds: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -90,6 +104,10 @@ pub struct VideoConfig {
     pub capture_system_audio: bool,
     #[serde(default = "default_video_bg")]
     pub video_background: String,
+    #[serde(default)]
+    pub custom_background_blob: Option<String>,
+    #[serde(default)]
+    pub preferred_camera_index: Option<u32>,
     #[serde(default = "default_true")]
     pub clips_enabled: bool,
     #[serde(default = "default_clip_buffer_secs")]
@@ -104,6 +122,8 @@ impl Default for VideoConfig {
             hardware_encoding: true,
             capture_system_audio: true,
             video_background: "none".into(),
+            custom_background_blob: None,
+            preferred_camera_index: None,
             clips_enabled: true,
             clip_buffer_secs: 60,
         }
@@ -117,6 +137,8 @@ pub struct KeybindConfig {
     pub push_to_talk: String,
     pub quick_switcher: String,
     pub search_messages: String,
+    #[serde(default = "default_save_clip_keybind")]
+    pub save_clip: String,
 }
 
 impl Default for KeybindConfig {
@@ -127,6 +149,7 @@ impl Default for KeybindConfig {
             push_to_talk: "Mouse4".into(),
             quick_switcher: "Ctrl+K".into(),
             search_messages: "Ctrl+F".into(),
+            save_clip: "Alt+C".into(),
         }
     }
 }

@@ -579,6 +579,7 @@ impl ChudCordApp {
             vad_threshold_db: config.audio.vad_threshold_db,
             push_to_talk: config.audio.push_to_talk,
             rnnoise_enabled: config.audio.rnnoise_enabled,
+            opus_bitrate_kbps: config.audio.opus_bitrate_kbps,
         });
 
         let input_devices = VoiceEngine::list_input_devices_static();
@@ -1181,6 +1182,7 @@ impl ChudCordApp {
             vad_threshold_db: self.config.audio.vad_threshold_db,
             push_to_talk: self.config.audio.push_to_talk,
             rnnoise_enabled: self.config.audio.rnnoise_enabled,
+            opus_bitrate_kbps: self.config.audio.opus_bitrate_kbps,
         });
     }
 
@@ -1200,6 +1202,7 @@ impl ChudCordApp {
             muted: self.self_muted,
             deafened: self.self_deafened,
             sharing_screen: self.is_sharing_screen,
+            camera_on: false,
             stream_title: self.my_stream_title.clone(),
             peer_hint: net.local_peer_hint(),
         };
@@ -1525,6 +1528,7 @@ impl ChudCordApp {
                 }
                 NetEvent::GroupDmInvited { .. } => Task::none(),
                 NetEvent::BlobProgress(_) => Task::none(),
+                NetEvent::VideoPacketReady { .. } | NetEvent::SoundboardPlayed { .. } => Task::none(),
                 NetEvent::PeerError { context, error } => {
                     self.toast = Some(format!("{context}: {error}"));
                     Task::none()
@@ -2912,6 +2916,7 @@ impl ChudCordApp {
                         muted: self.self_muted,
                         deafened: self.self_deafened,
                         sharing_screen: false,
+                        camera_on: false,
                         stream_title: None,
                         peer_hint: net.local_peer_hint(),
                     };
