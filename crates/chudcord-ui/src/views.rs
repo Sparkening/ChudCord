@@ -1,43 +1,37 @@
 use chudcord_core::{
     identity::UserId,
-    model::{BlobHash, ChannelKind, ChatMessage, PresenceStatus, Role},
-    theme::MessageDensity,
+    model::{BlobHash, ChannelKind, PresenceStatus, Role},
 };
-use chudcord_media::CapturedThumbnail;
-use chudcord_net::VoiceParticipantState;
-use chrono::{Local, TimeZone};
 use iced::{
+    alignment,
     widget::{
-        button, column, container, image, markdown, row, scrollable, slider, text, text_input,
-        toggler, Column, Row,
+        button, column, container, image, mouse_area, opaque, row, scrollable, stack, text,
+        text_input, Column, Row,
     },
     Alignment, Color, ContentFit, Element, Length, Padding,
 };
 
 use crate::{
     app::{
-        ActiveOverlay, ActiveScreen, ChudCordApp, Message, SettingsTab, SharePickerTab,
-        SpaceModalTab,
+        ActiveOverlay, ActiveScreen, ChudCordApp, FriendsTab, Message, ProfilePopoutAnchor,
+        SettingsTab, SpaceModalTab,
     },
     icons::Icon,
     palette::{
-        circle_badge_style, danger_button, divider_style, elevated_card_style, ghost_button,
-        hex_color, icon_danger_toggle, panel_style, pill_badge_style, primary_button, rail_button,
-        reaction_pill, speaking_tile_style, surface_button, themed_input, toned_button,
-        transparent_input, user_accent_color, ButtonTone, Palette,
+        add_friend_button, alpha_color, channel_row_button, circle_badge_style, discord_scrollable,
+        divider_style, elevated_card_style, floating_dock_style, friends_tab_button, ghost_button,
+        icon_button, icon_danger_toggle, menu_item_button, panel_style, pill_badge_style,
+        primary_button, rail_button, rounded_top_left_panel, search_box_style,
+        status_cutout_dot_style, surface_button, themed_input, transparent_input,
+        user_accent_color, Palette, BOLD, SEMIBOLD,
     },
 };
-
-const QUICK_EMOJIS: &[&str] = &[
-    "👍", "🔥", "😂", "❤️", "💀", "🚀", "👀", "🎉", "🫡", "💯", "🤝", "😤", "🧠", "⚡", "🎮", "🎧",
-    "🖥️", "🦀", "✨", "😎", "🤔", "😢", "👏", "🙌",
-];
 
 pub fn horizontal_space<'a>() -> Element<'a, Message> {
     container(text("")).width(Length::Fill).into()
 }
 
-fn truncate_label(s: &str, max_chars: usize) -> String {
+pub fn truncate_label(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let collected: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -60,61 +54,317 @@ impl ChudCordApp {
     pub fn view(&self) -> Element<'_, Message> {
         let p = self.palette();
 
-        let main_content: Element<'_, Message> = if let Some(ref ov) = self.overlay {
-            self.view_overlay(ov, p)
-        } else {
-            match self.screen {
-                ActiveScreen::Settings(tab) => self.view_settings(tab, p),
-                ActiveScreen::VoiceStage if self.stream_fullscreen => {
-                    self.view_voice_stage(p)
-                }
-                ActiveScreen::Chat | ActiveScreen::VoiceStage => self.view_workspace(p),
-            }
-        };
+        let base: Element<'_, Message> =
+            if self.screen == ActiveScreen::VoiceStage && self.stream_fullscreen {
+                self.view_voice_stage(p)
+            } else {
+                self.view_workspace(p)
+            };
+
+        let mut layers = stack![base];
+
+        if let ActiveScreen::Settings(tab) = self.screen {
+            let backdrop_a = self
+                .overlay_anim
+                .interpolate(0.0_f32, 0.72_f32, self.anim_now);
+            let glide_y = if self.config.general.reduced_motion {
+                0.0
+            } else {
+                self.overlay_anim
+                    .interpolate(18.0_f32, 0.0_f32, self.anim_now)
+            };
+            let modal = opaque(self.view_settings(tab, p));
+            let backdrop = opaque(
+                mouse_area(
+                    container(modal)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding(Padding {
+                            top: 24.0 + glide_y,
+                            right: 24.0,
+                            bottom: 24.0,
+                            left: 24.0,
+                        })
+                        .center(Length::Fill)
+                        .style(panel_style(
+                            Color::from_rgba(0.0, 0.0, 0.0, backdrop_a),
+                            None,
+                            0.0,
+                        )),
+                )
+                .on_press(Message::CloseSettings),
+            );
+            layers = layers.push(backdrop);
+        } else if let Some(ref ov) = self.overlay {
+            let backdrop_a = self
+                .overlay_anim
+                .interpolate(0.0_f32, 0.70_f32, self.anim_now);
+            let glide_y = if self.config.general.reduced_motion {
+                0.0
+            } else {
+                self.overlay_anim
+                    .interpolate(16.0_f32, 0.0_f32, self.anim_now)
+            };
+            let card = opaque(self.view_overlay_card(ov, p));
+            let positioned: Element<'_, Message> = match ov {
+                ActiveOverlay::ProfilePopout {
+                    anchor: ProfilePopoutAnchor::BottomLeft,
+                    ..
+                } => container(card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(alignment::Horizontal::Left)
+                    .align_y(alignment::Vertical::Bottom)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: (72.0 - glide_y).max(58.0),
+                        left: 10.0,
+                    })
+                    .style(panel_style(Color::TRANSPARENT, None, 0.0))
+                    .into(),
+                ActiveOverlay::ProfilePopout {
+                    anchor: ProfilePopoutAnchor::MemberList,
+                    ..
+                } => container(card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(alignment::Horizontal::Right)
+                    .align_y(alignment::Vertical::Top)
+                    .padding(Padding {
+                        top: 88.0 + glide_y,
+                        right: 252.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .style(panel_style(Color::TRANSPARENT, None, 0.0))
+                    .into(),
+                ActiveOverlay::ProfilePopout {
+                    anchor: ProfilePopoutAnchor::Center,
+                    ..
+                } => container(card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(Padding {
+                        top: glide_y,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .center(Length::Fill)
+                    .style(panel_style(
+                        Color::from_rgba(0.0, 0.0, 0.0, backdrop_a * 0.45),
+                        None,
+                        0.0,
+                    ))
+                    .into(),
+                _ => container(card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(Padding {
+                        top: glide_y,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .center(Length::Fill)
+                    .style(panel_style(
+                        Color::from_rgba(0.0, 0.0, 0.0, backdrop_a),
+                        None,
+                        0.0,
+                    ))
+                    .into(),
+            };
+            let backdrop = opaque(mouse_area(positioned).on_press(Message::CloseOverlay));
+            layers = layers.push(backdrop);
+        }
 
         if let Some(ref toast) = self.toast {
-            let banner = container(
-                row![
-                    text(toast).size(13).color(Color::WHITE),
-                    horizontal_space(),
-                    button(Icon::Close.view(14.0, Color::WHITE))
-                        .on_press(Message::DismissToast)
-                        .style(ghost_button(p, false))
-                        .padding([3, 6]),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(10),
-            )
-            .padding([8, 16])
-            .width(Length::Fill)
-            .style(panel_style(p.accent, None, 0.0));
+            let t_bottom = if self.config.general.reduced_motion {
+                24.0
+            } else {
+                self.toast_anim
+                    .interpolate(4.0_f32, 24.0_f32, self.anim_now)
+            };
+            let pill = opaque(
+                container(
+                    row![
+                        text(toast).size(13).color(p.text_primary),
+                        button(Icon::Close.view(14.0, p.text_muted))
+                            .on_press(Message::DismissToast)
+                            .style(icon_button(p))
+                            .padding([3, 5]),
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(12),
+                )
+                .padding([10, 16])
+                .style(elevated_card_style(p.bg_surface, p.border, 10.0)),
+            );
 
-            column![banner, main_content]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            main_content
+            layers = layers.push(
+                container(pill)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(alignment::Horizontal::Center)
+                    .align_y(alignment::Vertical::Bottom)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 24.0,
+                        bottom: t_bottom,
+                        left: 24.0,
+                    }),
+            );
         }
+
+        layers.into()
+    }
+
+    fn view_top_app_bar(&self, p: Palette) -> Element<'_, Message> {
+        let (ctx_icon, ctx_title): (Element<'_, Message>, String) = if self.showing_friends() {
+            (Icon::Users.view(14.0, p.text_secondary).into(), "Friends".into())
+        } else if let Some(sp) = self.active_space() {
+            if sp.is_dm {
+                (
+                    Icon::AtSign.view(14.0, p.text_secondary).into(),
+                    format!("Direct Messages • {}", self.dm_title(sp)),
+                )
+            } else {
+                (
+                    container(
+                        text(self.initials_for(&sp.name))
+                            .size(9)
+                            .font(BOLD)
+                            .color(Color::WHITE),
+                    )
+                    .width(Length::Fixed(18.0))
+                    .height(Length::Fixed(18.0))
+                    .center(Length::Fixed(18.0))
+                    .style(panel_style(p.accent, None, 5.0))
+                    .into(),
+                    sp.name.clone(),
+                )
+            }
+        } else {
+            (
+                Icon::DiscordHome.view(15.0, p.text_secondary).into(),
+                "ChudCord".into(),
+            )
+        };
+
+        let center_badge = row![
+            ctx_icon,
+            text(truncate_label(&ctx_title, 34))
+                .size(12)
+                .font(SEMIBOLD)
+                .color(p.text_secondary)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+
+        let right_controls = row![
+            container(
+                row![
+                    container(text(""))
+                        .width(Length::Fixed(6.0))
+                        .height(Length::Fixed(6.0))
+                        .style(pill_badge_style(if self.is_online {
+                            p.status_online
+                        } else {
+                            p.status_idle
+                        })),
+                    text(&self.net_status)
+                        .size(11)
+                        .color(p.text_muted)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 8])
+            .style(panel_style(p.bg_surface, Some(p.border), 999.0)),
+            button(Icon::Sync.view(13.0, p.text_muted))
+                .padding([3, 5])
+                .on_press(Message::TriggerManualSync)
+                .style(icon_button(p)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        container(
+            row![
+                container(text("")).width(Length::Fill),
+                center_badge,
+                container(right_controls)
+                    .width(Length::Fill)
+                    .align_right(Length::Fill),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .height(Length::Fixed(32.0))
+        .center_y(Length::Fixed(32.0))
+        .padding([0, 12])
+        .width(Length::Fill)
+        .style(panel_style(p.bg_rail, None, 0.0))
+        .into()
     }
 
     fn view_workspace(&self, p: Palette) -> Element<'_, Message> {
+        let top_bar = self.view_top_app_bar(p);
         let rail = self.view_space_rail(p);
-        let sidebar = self.view_channel_sidebar(p);
-        let center = match self.screen {
-            ActiveScreen::VoiceStage => self.view_voice_stage(p),
-            _ => self.view_chat_area(p),
+        let sidebar = self.view_sidebar_shell(p);
+        let floating_dock = container(self.view_floating_dock(p))
+            .padding(Padding {
+                top: 6.0,
+                right: 8.0,
+                bottom: 8.0,
+                left: 8.0,
+            })
+            .width(Length::Fixed(312.0));
+
+        let left_column = container(
+            column![
+                row![rail, sidebar]
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                floating_dock,
+            ]
+            .width(Length::Fixed(312.0))
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(312.0))
+        .height(Length::Fill)
+        .style(panel_style(p.bg_rail, None, 0.0));
+
+        let center_content: Element<'_, Message> = if self.showing_friends() {
+            self.view_friends(p)
+        } else if self.screen == ActiveScreen::VoiceStage {
+            self.view_voice_stage(p)
+        } else {
+            self.view_chat_area(p)
         };
 
-        let mut layout = row![rail, sidebar, center]
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let center = column![
+            container(text(""))
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .style(divider_style(p.border)),
+            center_content,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
 
-        if self.config.general.show_member_list && self.screen == ActiveScreen::Chat {
-            layout = layout.push(self.view_member_list(p));
-        }
-
-        layout.into()
+        column![
+            top_bar,
+            row![left_column, center]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     pub fn view_avatar<'a>(
@@ -148,15 +398,51 @@ impl ChudCordApp {
         let name = self.display_name_for(user_id);
         let initials = self.initials_for(&name);
         let bg = user_accent_color(user_id);
-        container(text(initials).size((size * 0.38).max(10.0)).color(Color::WHITE))
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .center_x(Length::Fixed(size))
-            .center_y(Length::Fixed(size))
-            .style(circle_badge_style(bg, ring))
-            .into()
+        container(
+            text(initials)
+                .size((size * 0.38).max(10.0))
+                .font(SEMIBOLD)
+                .color(Color::WHITE),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .center_x(Length::Fixed(size))
+        .center_y(Length::Fixed(size))
+        .style(circle_badge_style(bg, ring))
+        .into()
     }
 
+    pub fn view_avatar_status<'a>(
+        &'a self,
+        user_id: UserId,
+        blob: Option<&'a BlobHash>,
+        size: f32,
+        cutout_bg: Color,
+        p: Palette,
+    ) -> Element<'a, Message> {
+        let dot_size = (size * 0.40).max(11.0);
+        let border_w = (size * 0.09).max(2.5);
+        let dot_color = presence_color(self.presence_of(user_id), p);
+
+        let dot = container(text(""))
+            .width(Length::Fixed(dot_size))
+            .height(Length::Fixed(dot_size))
+            .style(status_cutout_dot_style(dot_color, cutout_bg, border_w));
+
+        stack![
+            self.view_avatar(user_id, blob, size, false, p),
+            container(dot)
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .align_right(Length::Fixed(size))
+                .align_bottom(Length::Fixed(size)),
+        ]
+        .into()
+    }
+
+    // -----------------------------------------------------------------------
+    // 72px SERVER RAIL (#1E1F22)
+    // -----------------------------------------------------------------------
     fn view_space_rail(&self, p: Palette) -> Element<'_, Message> {
         let mut items = Column::new()
             .spacing(8)
@@ -168,24 +454,116 @@ impl ChudCordApp {
                 left: 0.0,
             });
 
-        let group_spaces: Vec<_> = self.spaces.iter().filter(|s| !s.is_dm).collect();
-        let dm_spaces: Vec<_> = self.spaces.iter().filter(|s| s.is_dm).collect();
+        let unread_dm_count = self
+            .spaces
+            .iter()
+            .filter(|s| s.is_dm && self.unread_spaces.contains(&s.id))
+            .count();
 
-        // Group Spaces
-        for space in group_spaces {
-            let active = self.active_space_id.as_ref() == Some(&space.id);
+        // 1. Discord Home (Friends & DMs) squircle
+        let home_active = self.nav_home;
+        let active_pill_h = self
+            .rail_pill_anim
+            .interpolate_with(|t| 10.0 + 30.0 * t, self.anim_now);
+        let home_pill_h = if home_active {
+            active_pill_h
+        } else if unread_dm_count > 0 {
+            8.0
+        } else {
+            0.0
+        };
+        let home_btn = button(
+            container(Icon::DiscordHome.view(
+                28.0,
+                if home_active {
+                    Color::WHITE
+                } else {
+                    p.text_primary
+                },
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center(Length::Fill),
+        )
+        .width(48)
+        .height(48)
+        .padding(0)
+        .on_press(Message::OpenHome)
+        .style(rail_button(p, home_active, None));
+
+        let home_widget: Element<'_, Message> = if unread_dm_count > 0 {
+            let badge = container(
+                text(format!("{unread_dm_count}"))
+                    .size(10)
+                    .font(BOLD)
+                    .color(Color::WHITE),
+            )
+            .padding([1, 5])
+            .style(status_cutout_dot_style(p.danger, p.bg_rail, 2.5));
+            stack![
+                home_btn,
+                container(badge)
+                    .width(Length::Fixed(48.0))
+                    .height(Length::Fixed(48.0))
+                    .align_right(Length::Fixed(48.0))
+                    .align_bottom(Length::Fixed(48.0)),
+            ]
+            .into()
+        } else {
+            home_btn.into()
+        };
+
+        items = items.push(rail_item_row(home_pill_h, home_widget));
+
+        // 2. Popped-out unread DM avatars
+        for dm in self
+            .spaces
+            .iter()
+            .filter(|s| s.is_dm && self.unread_spaces.contains(&s.id))
+        {
+            let active = self.active_space_id.as_ref() == Some(&dm.id);
+            let pill_h = if active { 40.0 } else { 8.0 };
+            let icon_content: Element<'_, Message> = if let Some(peer) = self.dm_peer(dm) {
+                let blob = self
+                    .profiles
+                    .get(&peer)
+                    .and_then(|pr| pr.avatar_blob.as_ref());
+                self.view_avatar(peer, blob, 48.0, false, p)
+            } else {
+                container(Icon::MessageSquare.view(20.0, Color::WHITE))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center(Length::Fill)
+                    .into()
+            };
+            let btn = button(icon_content)
+                .width(48)
+                .height(48)
+                .padding(0)
+                .on_press(Message::SelectSpace(dm.id.clone()))
+                .style(rail_button(p, active, None));
+            items = items.push(rail_item_row(pill_h, btn.into()));
+        }
+
+        // 3. 32x2 divider
+        items = items.push(
+            container(text(""))
+                .width(Length::Fixed(32.0))
+                .height(Length::Fixed(2.0))
+                .style(divider_style(Color::from_rgb8(0x35, 0x36, 0x3C))),
+        );
+
+        // 4. Server squircles (non-DM spaces)
+        for space in self.spaces.iter().filter(|s| !s.is_dm) {
+            let active = !self.nav_home && self.active_space_id.as_ref() == Some(&space.id);
             let unread = self.unread_spaces.contains(&space.id);
             let pill_h = if active {
-                32.0
+                active_pill_h
             } else if unread {
-                10.0
+                8.0
             } else {
                 0.0
             };
-            let pill = container(text(""))
-                .width(Length::Fixed(4.0))
-                .height(Length::Fixed(pill_h))
-                .style(pill_badge_style(Color::WHITE));
 
             let icon_content: Element<'_, Message> = if let Some(ref hash) = space.icon_blob {
                 if let Some(handle) = self.image_cache.get(hash) {
@@ -195,216 +573,319 @@ impl ChudCordApp {
                         .content_fit(ContentFit::Cover)
                         .into()
                 } else {
-                    text(self.initials_for(&space.name)).size(15).into()
+                    text(self.initials_for(&space.name))
+                        .size(16)
+                        .font(SEMIBOLD)
+                        .into()
                 }
             } else {
-                text(self.initials_for(&space.name)).size(15).into()
+                text(self.initials_for(&space.name))
+                    .size(16)
+                    .font(SEMIBOLD)
+                    .into()
             };
 
             let btn = button(
                 container(icon_content)
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill),
+                    .center(Length::Fill)
+                    .clip(true),
             )
-            .width(46)
-            .height(46)
+            .width(48)
+            .height(48)
             .padding(0)
             .on_press(Message::SelectSpace(space.id.clone()))
             .style(rail_button(p, active, None));
 
-            items = items.push(
-                row![
-                    container(pill)
-                        .width(Length::Fixed(6.0))
-                        .center_y(Length::Fixed(46.0)),
-                    btn,
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            );
+            items = items.push(rail_item_row(pill_h, btn.into()));
         }
 
-        // Divider before DMs
-        if !dm_spaces.is_empty() {
-            items = items.push(
-                container(text(""))
-                    .width(Length::Fixed(32.0))
-                    .height(Length::Fixed(2.0))
-                    .style(divider_style(p.border)),
+        // 5. Add Server (+) button
+        let add_btn = button(
+            container(Icon::Plus.view(22.0, p.success))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center(Length::Fill),
+        )
+        .width(48)
+        .height(48)
+        .padding(0)
+        .on_press(Message::OpenOverlay(ActiveOverlay::SpaceModal(
+            SpaceModalTab::CreateSpace,
+        )))
+        .style(rail_button(p, false, Some(p.success)));
+        items = items.push(rail_item_row(0.0, add_btn.into()));
+
+        // 6. Join Server button
+        let join_btn = button(
+            container(Icon::Download.view(20.0, p.success))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center(Length::Fill),
+        )
+        .width(48)
+        .height(48)
+        .padding(0)
+        .on_press(Message::OpenOverlay(ActiveOverlay::SpaceModal(
+            SpaceModalTab::JoinInvite,
+        )))
+        .style(rail_button(p, false, Some(p.success)));
+        items = items.push(rail_item_row(0.0, join_btn.into()));
+
+        container(
+            scrollable(items)
+                .height(Length::Fill)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::hidden(),
+                )),
+        )
+        .width(72)
+        .height(Length::Fill)
+        .style(panel_style(p.bg_rail, None, 0.0))
+        .into()
+    }
+
+    // -----------------------------------------------------------------------
+    // 240px SIDEBAR SHELL (rounded top-left corner, Home DM OR Server Channels)
+    // -----------------------------------------------------------------------
+    fn view_sidebar_shell(&self, p: Palette) -> Element<'_, Message> {
+        let top_and_body: Element<'_, Message> = if self.nav_home {
+            self.view_sidebar_home(p)
+        } else {
+            self.view_sidebar_server(p)
+        };
+
+        container(top_and_body)
+            .width(240)
+            .height(Length::Fill)
+            .clip(true)
+            .style(rounded_top_left_panel(p.bg_sidebar, Some(p.border), 12.0))
+            .into()
+    }
+
+    fn view_sidebar_home(&self, p: Palette) -> Element<'_, Message> {
+        let top_bar = container(
+            button(
+                container(
+                    text("Find or start a conversation")
+                        .size(13)
+                        .color(p.text_muted)
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .height(Length::Fixed(28.0))
+                .padding([0, 8])
+                .center_y(Length::Fixed(28.0))
+                .style(search_box_style(p)),
+            )
+            .width(Length::Fill)
+            .padding(0)
+            .on_press(Message::OpenOverlay(ActiveOverlay::QuickSwitcher))
+            .style(ghost_button(p, false)),
+        )
+        .height(Length::Fixed(48.0))
+        .center_y(Length::Fixed(48.0))
+        .padding([0, 10])
+        .width(Length::Fill);
+
+        let mut list = Column::new().spacing(2).padding(8);
+
+        let friends_active = self.showing_friends();
+        list = list.push(
+            button(
+                row![
+                    Icon::Users.view(
+                        20.0,
+                        if friends_active {
+                            Color::WHITE
+                        } else {
+                            p.text_muted
+                        },
+                    ),
+                    text("Friends")
+                        .size(15)
+                        .font(if friends_active { SEMIBOLD } else { iced::Font::DEFAULT })
+                        .color(if friends_active {
+                            Color::WHITE
+                        } else {
+                            p.text_secondary
+                        }),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([8, 10])
+            .on_press(Message::OpenHome)
+            .style(channel_row_button(p, friends_active)),
+        );
+
+        list = list.push(
+            container(
+                row![
+                    text("DIRECT MESSAGES")
+                        .size(12)
+                        .font(SEMIBOLD)
+                        .color(p.text_muted),
+                    horizontal_space(),
+                    button(Icon::Plus.view(14.0, p.text_muted))
+                        .on_press(Message::SelectFriendsTab(FriendsTab::AddFriend))
+                        .style(icon_button(p))
+                        .padding([2, 4]),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding(Padding {
+                top: 14.0,
+                right: 4.0,
+                bottom: 4.0,
+                left: 8.0,
+            }),
+        );
+
+        let dms: Vec<_> = self.spaces.iter().filter(|s| s.is_dm).collect();
+        if dms.is_empty() {
+            list = list.push(
+                container(
+                    text("No direct messages yet.\nClick + or message any server member.")
+                        .size(12)
+                        .color(p.text_muted),
+                )
+                .padding([12, 8]),
             );
-            for dm in dm_spaces {
+        } else {
+            for dm in dms {
                 let active = self.active_space_id.as_ref() == Some(&dm.id);
                 let unread = self.unread_spaces.contains(&dm.id);
-                let pill_h = if active {
-                    30.0
-                } else if unread {
-                    10.0
-                } else {
-                    0.0
-                };
-                let pill = container(text(""))
-                    .width(Length::Fixed(4.0))
-                    .height(Length::Fixed(pill_h))
-                    .style(pill_badge_style(Color::WHITE));
+                let title = truncate_label(&self.dm_title(dm), 16);
+                let peer_opt = self.dm_peer(dm);
 
-                let btn = button(
-                    container(Icon::MessageSquare.view(
-                        20.0,
-                        if active { Color::WHITE } else { p.text_secondary },
-                    ))
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill),
-                )
-                .width(46)
-                .height(46)
-                .on_press(Message::SelectSpace(dm.id.clone()))
-                .style(rail_button(p, active, None));
+                let (avatar_elem, subtitle): (Element<'_, Message>, String) =
+                    if let Some(peer) = peer_opt {
+                        let pr = self.profiles.get(&peer);
+                        let blob = pr.and_then(|x| x.avatar_blob.as_ref());
+                        let sub = pr
+                            .filter(|x| !x.custom_status_text.trim().is_empty())
+                            .map(|x| {
+                                truncate_label(
+                                    &format!("{} {}", x.custom_status_emoji, x.custom_status_text)
+                                        .trim(),
+                                    18,
+                                )
+                            })
+                            .unwrap_or_default();
+                        (self.view_avatar_status(peer, blob, 32.0, p.bg_sidebar, p), sub)
+                    } else {
+                        (
+                            container(Icon::MessageSquare.view(16.0, p.text_secondary))
+                                .width(Length::Fixed(32.0))
+                                .height(Length::Fixed(32.0))
+                                .center(Length::Fixed(32.0))
+                                .style(circle_badge_style(p.bg_surface, None))
+                                .into(),
+                            String::new(),
+                        )
+                    };
 
-                items = items.push(
-                    row![
-                        container(pill)
-                            .width(Length::Fixed(6.0))
-                            .center_y(Length::Fixed(46.0)),
-                        btn,
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
+                let mut name_col = Column::new().spacing(1);
+                name_col = name_col.push(
+                    text(title)
+                        .size(15)
+                        .font(if active || unread {
+                            SEMIBOLD
+                        } else {
+                            iced::Font::DEFAULT
+                        })
+                        .color(if active || unread {
+                            Color::WHITE
+                        } else {
+                            p.text_secondary
+                        })
+                        .wrapping(text::Wrapping::None),
+                );
+                if !subtitle.is_empty() {
+                    name_col = name_col.push(
+                        text(subtitle)
+                            .size(12)
+                            .color(p.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    );
+                }
+
+                let mut dm_row = row![avatar_elem, name_col, horizontal_space()]
+                    .spacing(10)
+                    .align_y(Alignment::Center);
+
+                if active {
+                    dm_row = dm_row.push(
+                        button(Icon::Close.view(13.0, p.text_muted))
+                            .on_press(Message::LeaveSpace(dm.id.clone()))
+                            .style(icon_button(p))
+                            .padding([2, 3]),
+                    );
+                }
+
+                list = list.push(
+                    button(dm_row)
+                        .width(Length::Fill)
+                        .padding([6, 8])
+                        .on_press(Message::SelectSpace(dm.id.clone()))
+                        .style(channel_row_button(p, active)),
                 );
             }
         }
 
-        let add_btn = button(
-            container(Icon::Plus.view(20.0, p.status_online))
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-        )
-        .width(46)
-        .height(46)
-        .on_press(Message::OpenOverlay(ActiveOverlay::SpaceModal(
-            SpaceModalTab::CreateSpace,
-        )))
-        .style(rail_button(p, false, Some(p.bg_surface)));
-
-        let settings_btn = button(
-            container(Icon::Settings.view(19.0, p.text_secondary))
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-        )
-        .width(46)
-        .height(46)
-        .on_press(Message::OpenSettings(SettingsTab::Profile))
-        .style(rail_button(p, false, Some(p.bg_surface)));
-
-        let rail_col = column![
-            scrollable(items).height(Length::Fill),
-            container(
-                column![
-                    container(text(""))
-                        .width(Length::Fixed(32.0))
-                        .height(Length::Fixed(1.0))
-                        .style(divider_style(p.border)),
-                    add_btn,
-                    settings_btn
-                ]
-                .spacing(10)
-                .align_x(Alignment::Center),
-            )
-            .padding([10, 0])
-            .center_x(Length::Fill),
+        column![
+            top_bar,
+            container(text(""))
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .style(divider_style(p.border)),
+            scrollable(list)
+                .height(Length::Fill)
+                .style(discord_scrollable(p)),
         ]
-        .width(72)
-        .height(Length::Fill);
-
-        container(rail_col)
-            .width(72)
-            .height(Length::Fill)
-            .style(panel_style(p.bg_rail, None, 0.0))
-            .into()
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
-    fn view_channel_sidebar(&self, p: Palette) -> Element<'_, Message> {
+    fn view_sidebar_server(&self, p: Palette) -> Element<'_, Message> {
         let space_name = self
             .active_space()
-            .map(|s| s.name.as_str())
-            .unwrap_or("ChudCord");
-        let is_dm = self.active_space().map_or(false, |s| s.is_dm);
-        let can_manage = self.my_role_in_active_space().can_manage_channels() && !is_dm;
+            .map(|s| truncate_label(&s.name, 20))
+            .unwrap_or_else(|| "ChudCord".into());
+        let can_manage = self.my_role_in_active_space().can_manage_channels();
 
-        let mut header_actions = Row::new().spacing(4).align_y(Alignment::Center);
-        if can_manage {
-            header_actions = header_actions.push(
-                button(Icon::Sliders.view(15.0, p.text_secondary))
-                    .on_press(Message::OpenOverlay(ActiveOverlay::SpaceSettings))
-                    .style(ghost_button(p, false))
-                    .padding([5, 6]),
-            );
-        }
-        header_actions = header_actions.push(
-            button(Icon::Plus.view(15.0, p.text_secondary))
-                .on_press(Message::ToggleNewChannelForm)
-                .style(ghost_button(p, self.show_new_channel_form))
-                .padding([5, 6]),
-        );
-
-        let header = container(
-            row![
-                text(space_name).size(15).color(p.text_primary),
-                horizontal_space(),
-                header_actions,
-            ]
-            .align_y(Alignment::Center),
-        )
-        .height(Length::Fixed(54.0))
-        .center_y(Length::Fixed(54.0))
-        .padding([0, 14])
-        .width(Length::Fill)
-        .style(panel_style(p.bg_sidebar, None, 0.0));
-
-        let mut list = Column::new().spacing(3).padding([10, 8]);
-
-        // Quick P2P Invite / Sync Action Strip
-        list = list.push(
+        let header = button(
             container(
                 row![
-                    button(
-                        row![
-                            Icon::Copy.view(12.0, p.text_primary),
-                            text(if is_dm { "Friend Code" } else { "Invite" }).size(11),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
-                    )
-                    .width(Length::Fill)
-                    .on_press(if is_dm {
-                        Message::CopyMyFriendCode
+                    text(space_name)
+                        .size(16)
+                        .font(SEMIBOLD)
+                        .color(p.text_primary)
+                        .wrapping(text::Wrapping::None),
+                    horizontal_space(),
+                    if self.server_menu_open {
+                        Icon::Close.view(16.0, p.text_primary)
                     } else {
-                        Message::CopyActiveInvite
-                    })
-                    .style(surface_button(p, false))
-                    .padding([6, 10]),
-                    button(
-                        row![
-                            Icon::Sync.view(12.0, p.text_secondary),
-                            text("Sync").size(11),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press(Message::TriggerManualSync)
-                    .style(ghost_button(p, false))
-                    .padding([6, 9]),
+                        Icon::ChevronDown.view(16.0, p.text_primary)
+                    },
                 ]
-                .spacing(6),
+                .align_y(Alignment::Center),
             )
-            .padding(Padding {
-                top: 0.0,
-                right: 2.0,
-                bottom: 8.0,
-                left: 2.0,
-            }),
-        );
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_y(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(48.0))
+        .padding([0, 16])
+        .on_press(Message::ToggleServerMenu)
+        .style(ghost_button(p, self.server_menu_open));
+
+        let mut list = Column::new().spacing(2).padding([8, 8]);
 
         if self.show_new_channel_form {
             let kind_row = row![
@@ -414,7 +895,10 @@ impl ChudCordApp {
                         .align_y(Alignment::Center),
                 )
                 .on_press(Message::NewChannelKindSelected(ChannelKind::Text))
-                .style(surface_button(p, self.new_channel_kind == ChannelKind::Text))
+                .style(surface_button(
+                    p,
+                    self.new_channel_kind == ChannelKind::Text
+                ))
                 .padding([5, 9]),
                 button(
                     row![Icon::Volume.view(12.0, Color::WHITE), text("Voice").size(11)]
@@ -422,22 +906,36 @@ impl ChudCordApp {
                         .align_y(Alignment::Center),
                 )
                 .on_press(Message::NewChannelKindSelected(ChannelKind::Voice))
-                .style(surface_button(p, self.new_channel_kind == ChannelKind::Voice))
+                .style(surface_button(
+                    p,
+                    self.new_channel_kind == ChannelKind::Voice
+                ))
                 .padding([5, 9]),
             ]
             .spacing(6);
 
             let form = container(
                 column![
-                    text("Create Channel").size(12).color(p.text_secondary),
-                    text_input("channel-name", &self.new_channel_name)
+                    row![
+                        text("Create Channel")
+                            .size(12)
+                            .font(SEMIBOLD)
+                            .color(p.text_primary),
+                        horizontal_space(),
+                        button(Icon::Close.view(12.0, p.text_muted))
+                            .on_press(Message::ToggleNewChannelForm)
+                            .style(icon_button(p))
+                            .padding([2, 3]),
+                    ]
+                    .align_y(Alignment::Center),
+                    text_input("new-channel", &self.new_channel_name)
                         .on_input(Message::NewChannelNameChanged)
                         .on_submit(Message::CreateChannelSubmit)
                         .size(13)
                         .padding(7)
                         .style(themed_input(p)),
                     kind_row,
-                    button(text("Create").size(12))
+                    button(text("Create Channel").size(12))
                         .on_press(Message::CreateChannelSubmit)
                         .style(primary_button(p))
                         .padding([6, 12]),
@@ -445,106 +943,175 @@ impl ChudCordApp {
                 .spacing(8),
             )
             .padding(10)
-            .style(panel_style(p.bg_surface, Some(p.border), p.radius));
-
+            .style(panel_style(p.bg_surface, Some(p.border), 6.0));
             list = list.push(form);
         }
 
-        // TEXT CHANNELS
-        list = list.push(
-            container(text("TEXT CHANNELS").size(10).color(p.text_muted)).padding([4, 6]),
-        );
-        for ch in self.channels.iter().filter(|c| c.kind == ChannelKind::Text) {
-            let active =
-                self.screen == ActiveScreen::Chat && self.active_channel_id.as_ref() == Some(&ch.id);
-            let unread = self.unread_channels.contains(&ch.id);
-            let icon_col = if active || unread {
-                p.text_primary
-            } else {
-                p.text_muted
-            };
-
-            let mut ch_row = row![
-                Icon::Hash.view(15.0, icon_col),
-                text(&ch.name)
-                    .size(14)
-                    .color(if active || unread {
-                        p.text_primary
-                    } else {
-                        p.text_secondary
-                    }),
-                horizontal_space(),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            if unread {
-                ch_row = ch_row.push(
-                    container(text(""))
-                        .width(Length::Fixed(7.0))
-                        .height(Length::Fixed(7.0))
-                        .style(pill_badge_style(p.accent)),
-                );
-            }
-
-            let btn = button(ch_row)
-                .width(Length::Fill)
-                .padding([7, 10])
-                .on_press(Message::SelectChannel(ch.id.clone()))
-                .style(ghost_button(p, active));
-            list = list.push(btn);
-        }
-
-        // VOICE & SCREEN SHARE CHANNELS + live nested participant list!
-        list = list.push(
-            container(text("VOICE CHANNELS").size(10).color(p.text_muted)).padding(Padding {
-                top: 14.0,
-                right: 6.0,
-                bottom: 4.0,
-                left: 6.0,
-            }),
-        );
-        for ch in self.channels.iter().filter(|c| c.kind == ChannelKind::Voice) {
-            let connected = self.active_voice_channel.as_ref() == Some(&ch.id);
-            let viewing_stage = connected && self.screen == ActiveScreen::VoiceStage;
-            let btn = button(
+        // TEXT CHANNELS category
+        let mut text_cat = Row::new().spacing(4).align_y(Alignment::Center);
+        text_cat = text_cat.push(
+            button(
                 row![
-                    Icon::Volume.view(
-                        15.0,
-                        if connected {
-                            p.status_online
-                        } else {
-                            p.text_muted
-                        },
-                    ),
-                    text(&ch.name)
-                        .size(14)
-                        .color(if connected {
-                            p.text_primary
-                        } else {
-                            p.text_secondary
-                        }),
-                    horizontal_space(),
-                    if connected {
-                        text("OPEN").size(10).color(p.status_online)
+                    if self.collapse_text {
+                        Icon::ChevronRight.view(12.0, p.text_muted)
                     } else {
-                        text("").size(10)
+                        Icon::ChevronDown.view(12.0, p.text_muted)
                     },
+                    text("TEXT CHANNELS")
+                        .size(12)
+                        .font(SEMIBOLD)
+                        .color(p.text_muted),
                 ]
-                .spacing(8)
+                .spacing(4)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding([7, 10])
-            .on_press(if connected {
-                Message::OpenVoiceStage
-            } else {
-                Message::JoinVoiceChannel(ch.id.clone())
-            })
-            .style(ghost_button(p, viewing_stage));
-            list = list.push(btn);
+            .padding([4, 2])
+            .on_press(Message::ToggleCollapseText)
+            .style(ghost_button(p, false)),
+        );
+        if can_manage {
+            text_cat = text_cat.push(
+                button(Icon::Plus.view(14.0, p.text_muted))
+                    .on_press(Message::OpenNewChannel(ChannelKind::Text))
+                    .style(icon_button(p))
+                    .padding([3, 4]),
+            );
+        }
+        list = list.push(container(text_cat).padding(Padding {
+            top: 8.0,
+            right: 2.0,
+            bottom: 2.0,
+            left: 2.0,
+        }));
 
-            // Render every participant currently in this voice channel right underneath it!
+        for ch in self.channels.iter().filter(|c| c.kind == ChannelKind::Text) {
+            let active = self.screen == ActiveScreen::Chat
+                && self.active_channel_id.as_ref() == Some(&ch.id);
+            let unread = self.unread_channels.contains(&ch.id);
+            if self.collapse_text && !active && !unread {
+                continue;
+            }
+            let mut ch_row = Row::new().spacing(8).align_y(Alignment::Center);
+            if unread && !active {
+                ch_row = ch_row.push(
+                    container(text(""))
+                        .width(Length::Fixed(4.0))
+                        .height(Length::Fixed(8.0))
+                        .style(pill_badge_style(Color::WHITE)),
+                );
+            }
+            ch_row = ch_row
+                .push(Icon::Hash.view(
+                    20.0,
+                    if active || unread {
+                        p.text_primary
+                    } else {
+                        p.text_muted
+                    },
+                ))
+                .push(
+                    text(truncate_label(&ch.name, 20))
+                        .size(15)
+                        .font(if unread && !active {
+                            SEMIBOLD
+                        } else {
+                            iced::Font::DEFAULT
+                        })
+                        .color(if active || unread {
+                            Color::WHITE
+                        } else {
+                            p.text_muted
+                        })
+                        .wrapping(text::Wrapping::None),
+                );
+
+            list = list.push(
+                button(ch_row)
+                    .width(Length::Fill)
+                    .padding([6, 8])
+                    .on_press(Message::SelectChannel(ch.id.clone()))
+                    .style(channel_row_button(p, active)),
+            );
+        }
+
+        // VOICE CHANNELS category
+        let mut voice_cat = Row::new().spacing(4).align_y(Alignment::Center);
+        voice_cat = voice_cat.push(
+            button(
+                row![
+                    if self.collapse_voice {
+                        Icon::ChevronRight.view(12.0, p.text_muted)
+                    } else {
+                        Icon::ChevronDown.view(12.0, p.text_muted)
+                    },
+                    text("VOICE CHANNELS")
+                        .size(12)
+                        .font(SEMIBOLD)
+                        .color(p.text_muted),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([4, 2])
+            .on_press(Message::ToggleCollapseVoice)
+            .style(ghost_button(p, false)),
+        );
+        if can_manage {
+            voice_cat = voice_cat.push(
+                button(Icon::Plus.view(14.0, p.text_muted))
+                    .on_press(Message::OpenNewChannel(ChannelKind::Voice))
+                    .style(icon_button(p))
+                    .padding([3, 4]),
+            );
+        }
+        list = list.push(container(voice_cat).padding(Padding {
+            top: 14.0,
+            right: 2.0,
+            bottom: 2.0,
+            left: 2.0,
+        }));
+
+        for ch in self.channels.iter().filter(|c| c.kind == ChannelKind::Voice) {
+            let connected = self.active_voice_channel.as_ref() == Some(&ch.id);
+            let viewing_stage = connected && self.screen == ActiveScreen::VoiceStage;
+            if self.collapse_voice && !connected {
+                continue;
+            }
+            list = list.push(
+                button(
+                    row![
+                        Icon::Volume.view(
+                            20.0,
+                            if connected {
+                                p.status_online
+                            } else {
+                                p.text_muted
+                            },
+                        ),
+                        text(truncate_label(&ch.name, 20))
+                            .size(15)
+                            .color(if connected {
+                                Color::WHITE
+                            } else {
+                                p.text_muted
+                            })
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([6, 8])
+                .on_press(if connected {
+                    Message::OpenVoiceStage
+                } else {
+                    Message::JoinVoiceChannel(ch.id.clone())
+                })
+                .style(channel_row_button(p, viewing_stage)),
+            );
+
             if connected {
                 list = list.push(self.view_sidebar_voice_member(
                     self.identity.user_id(),
@@ -570,160 +1137,135 @@ impl ChudCordApp {
             }
         }
 
-        let mut sidebar_col = column![
+        let mut body_stack = stack![scrollable(list)
+            .height(Length::Fill)
+            .style(discord_scrollable(p))];
+
+        let menu_open_t = self
+            .server_menu_anim
+            .interpolate(0.0_f32, 1.0_f32, self.anim_now);
+        if self.server_menu_open || menu_open_t > 0.02 {
+            if let Some(sp) = self.active_space() {
+                let top_pad = if self.config.general.reduced_motion {
+                    8.0
+                } else {
+                    menu_open_t * 8.0
+                };
+                let mut menu_col = Column::new().spacing(2);
+                menu_col = menu_col.push(
+                    button(
+                        row![
+                            text("Invite People")
+                                .size(14)
+                                .font(SEMIBOLD)
+                                .color(p.accent),
+                            horizontal_space(),
+                            Icon::UserPlus.view(16.0, p.accent),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .on_press(Message::CopyActiveInvite)
+                    .style(menu_item_button(p, false)),
+                );
+                if can_manage {
+                    menu_col = menu_col.push(
+                        button(
+                            row![
+                                text("Server Settings").size(14),
+                                horizontal_space(),
+                                Icon::Settings.view(16.0, p.text_secondary),
+                            ]
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([8, 10])
+                        .on_press(Message::OpenOverlay(ActiveOverlay::SpaceSettings))
+                        .style(menu_item_button(p, false)),
+                    );
+                    menu_col = menu_col.push(
+                        button(
+                            row![
+                                text("Create Channel").size(14),
+                                horizontal_space(),
+                                Icon::Plus.view(16.0, p.text_secondary),
+                            ]
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([8, 10])
+                        .on_press(Message::OpenNewChannel(ChannelKind::Text))
+                        .style(menu_item_button(p, false)),
+                    );
+                }
+                menu_col = menu_col.push(
+                    button(
+                        row![
+                            text("Force P2P Sync").size(14),
+                            horizontal_space(),
+                            Icon::Sync.view(16.0, p.text_secondary),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .on_press(Message::TriggerManualSync)
+                    .style(menu_item_button(p, false)),
+                );
+                menu_col = menu_col.push(
+                    container(text(""))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(1.0))
+                        .style(divider_style(p.border)),
+                );
+                menu_col = menu_col.push(
+                    button(
+                        row![
+                            text("Leave Server").size(14),
+                            horizontal_space(),
+                            Icon::LogOut.view(16.0, p.danger),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .on_press(Message::LeaveSpace(sp.id.clone()))
+                    .style(menu_item_button(p, true)),
+                );
+
+                let menu_card = opaque(
+                    container(menu_col)
+                        .width(Length::Fill)
+                        .padding(6)
+                        .style(crate::palette::server_dropdown_style(p)),
+                );
+                body_stack = body_stack.push(
+                    container(menu_card)
+                        .padding(Padding {
+                            top: top_pad,
+                            right: 10.0,
+                            bottom: 8.0,
+                            left: 10.0,
+                        })
+                        .width(Length::Fill),
+                );
+            }
+        }
+
+        column![
             header,
             container(text(""))
                 .width(Length::Fill)
                 .height(Length::Fixed(1.0))
                 .style(divider_style(p.border)),
-            scrollable(list).height(Length::Fill),
-        ];
-
-        // Connected Voice Quick Control Bar
-        if self.active_voice_channel.is_some() {
-            let vc_name = self
-                .active_voice_channel
-                .as_ref()
-                .and_then(|cid| self.channels.iter().find(|c| &c.id == cid))
-                .map(|c| c.name.as_str())
-                .unwrap_or("Voice");
-
-            let voice_bar = container(
-                column![
-                    row![
-                        button(
-                            column![
-                                text("Voice Connected").size(12).color(p.status_online),
-                                text(format!("{vc_name} • Opus QUIC"))
-                                    .size(11)
-                                    .color(p.text_muted),
-                            ]
-                            .spacing(1),
-                        )
-                        .on_press(Message::OpenVoiceStage)
-                        .style(ghost_button(p, false))
-                        .padding([2, 4]),
-                        horizontal_space(),
-                        button(
-                            if self.is_sharing_screen {
-                                Icon::MonitorOff.view(16.0, p.status_online)
-                            } else {
-                                Icon::Monitor.view(16.0, p.text_secondary)
-                            },
-                        )
-                        .on_press(if self.is_sharing_screen {
-                            Message::StopScreenShare
-                        } else {
-                            Message::OpenSharePicker
-                        })
-                        .style(ghost_button(p, self.is_sharing_screen))
-                        .padding([6, 7]),
-                        button(Icon::PhoneOff.view(16.0, p.danger))
-                            .on_press(Message::LeaveVoiceChannel)
-                            .style(icon_danger_toggle(p, true))
-                            .padding([6, 7]),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(4),
-                ],
-            )
-            .padding([8, 10])
-            .width(Length::Fill)
-            .style(panel_style(p.bg_surface, Some(p.border), 0.0));
-            sidebar_col = sidebar_col.push(voice_bar);
-        }
-
-        // User Profile Dock
-        let status_color = presence_color(self.profile_draft.presence, p);
-        let status_subtitle = if !self.profile_draft.custom_status_text.trim().is_empty() {
-            format!(
-                "{} {}",
-                self.profile_draft.custom_status_emoji, self.profile_draft.custom_status_text
-            )
-        } else {
-            self.profile_draft.presence.label().to_string()
-        };
-
-        let my_avatar = self.view_avatar(
-            self.identity.user_id(),
-            self.profile_draft.avatar_blob.as_ref(),
-            34.0,
-            self.self_speaking,
-            p,
-        );
-
-        let dock_name = truncate_label(&self.profile_draft.display_name, 10);
-        let dock_status = truncate_label(&status_subtitle, 11);
-
-        let dock = container(
-            row![
-                button(
-                    row![
-                        my_avatar,
-                        column![
-                            text(dock_name)
-                                .size(13)
-                                .color(p.text_primary)
-                                .wrapping(text::Wrapping::None),
-                            row![
-                                container(text(""))
-                                    .width(Length::Fixed(7.0))
-                                    .height(Length::Fixed(7.0))
-                                    .style(pill_badge_style(status_color)),
-                                text(dock_status)
-                                    .size(11)
-                                    .color(p.text_muted)
-                                    .wrapping(text::Wrapping::None),
-                            ]
-                            .spacing(5)
-                            .align_y(Alignment::Center),
-                        ]
-                        .spacing(2),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
+            container(body_stack)
                 .width(Length::Fill)
-                .padding([3, 3])
-                .on_press(Message::OpenOverlay(ActiveOverlay::ProfilePopout(
-                    self.identity.user_id(),
-                )))
-                .style(ghost_button(p, false)),
-                button(if self.self_muted {
-                    Icon::MicOff.view(15.0, p.danger)
-                } else {
-                    Icon::Mic.view(15.0, p.text_secondary)
-                })
-                .on_press(Message::ToggleSelfMute)
-                .style(icon_danger_toggle(p, self.self_muted))
-                .padding([5, 5]),
-                button(if self.self_deafened {
-                    Icon::HeadphonesOff.view(15.0, p.danger)
-                } else {
-                    Icon::Headphones.view(15.0, p.text_secondary)
-                })
-                .on_press(Message::ToggleSelfDeafen)
-                .style(icon_danger_toggle(p, self.self_deafened))
-                .padding([5, 5]),
-                button(Icon::Settings.view(15.0, p.text_secondary))
-                    .on_press(Message::OpenSettings(SettingsTab::Appearance))
-                    .style(ghost_button(p, false))
-                    .padding([5, 5]),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(2),
-        )
-        .padding([8, 8])
+                .height(Length::Fill),
+        ]
         .width(Length::Fill)
-        .style(panel_style(p.bg_rail, None, 0.0));
-
-        sidebar_col = sidebar_col.push(dock);
-
-        container(sidebar_col)
-            .width(self.active_theme.layout.sidebar_width.clamp(220.0, 310.0))
-            .height(Length::Fill)
-            .style(panel_style(p.bg_sidebar, None, 0.0))
-            .into()
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_sidebar_voice_member(
@@ -740,30 +1282,31 @@ impl ChudCordApp {
             .get(&user_id)
             .and_then(|pr| pr.avatar_blob.as_ref());
         let mut r = row![
-            self.view_avatar(user_id, avatar_blob, 22.0, speaking, p),
-            text(self.display_name_for(user_id))
-                .size(12)
+            self.view_avatar(user_id, avatar_blob, 24.0, speaking, p),
+            text(truncate_label(&self.display_name_for(user_id), 14))
+                .size(13)
                 .color(if speaking {
-                    p.text_primary
+                    Color::WHITE
                 } else {
                     p.text_secondary
-                }),
+                })
+                .wrapping(text::Wrapping::None),
             horizontal_space(),
         ]
-        .spacing(7)
+        .spacing(8)
         .align_y(Alignment::Center);
 
         if sharing {
             r = r.push(
-                container(text("LIVE").size(9).color(Color::WHITE))
-                    .padding([2, 5])
+                container(text("LIVE").size(9).font(BOLD).color(Color::WHITE))
+                    .padding([1, 5])
                     .style(pill_badge_style(p.danger)),
             );
         }
         if deafened {
-            r = r.push(Icon::HeadphonesOff.view(12.0, p.danger));
+            r = r.push(Icon::HeadphonesOff.view(13.0, p.danger));
         } else if muted {
-            r = r.push(Icon::MicOff.view(12.0, p.danger));
+            r = r.push(Icon::MicOff.view(13.0, p.danger));
         }
 
         container(r)
@@ -771,1170 +1314,631 @@ impl ChudCordApp {
                 top: 3.0,
                 right: 8.0,
                 bottom: 3.0,
-                left: 26.0,
+                left: 36.0,
             })
             .width(Length::Fill)
             .into()
     }
 
-    fn view_chat_area(&self, p: Palette) -> Element<'_, Message> {
-        let ch_name = self
-            .active_channel()
-            .map(|c| c.name.as_str())
-            .unwrap_or("Select a channel");
-        let ch_topic = self
-            .active_channel()
-            .map(|c| c.topic.as_str())
-            .unwrap_or("");
+    // -----------------------------------------------------------------------
+    // FLOATING BOTTOM-LEFT DOCK (spans rail + sidebar, 2025/2026 Discord Refresh)
+    // -----------------------------------------------------------------------
+    fn view_floating_dock(&self, p: Palette) -> Element<'_, Message> {
+        let mut col = Column::new().width(Length::Fill);
 
-        let top_bar = container(
-            row![
-                Icon::Hash.view(18.0, p.text_muted),
-                text(ch_name).size(15).color(p.text_primary),
-                if !ch_topic.is_empty() {
-                    text(format!("  •  {ch_topic}")).size(12).color(p.text_muted)
-                } else {
-                    text("").size(12)
-                },
-                horizontal_space(),
-                container(
+        if let Some(ref vc_id) = self.active_voice_channel {
+            let vc_name = self
+                .channels
+                .iter()
+                .find(|c| &c.id == vc_id)
+                .map(|c| c.name.as_str())
+                .unwrap_or("Voice");
+            let sp_name = self
+                .active_voice_space
+                .as_ref()
+                .and_then(|sid| self.spaces.iter().find(|s| &s.id == sid))
+                .map(|s| s.name.as_str())
+                .unwrap_or("ChudCord");
+
+            let voice_panel = container(
+                column![
                     row![
-                        container(text(""))
-                            .width(Length::Fixed(7.0))
-                            .height(Length::Fixed(7.0))
-                            .style(pill_badge_style(if self.is_online {
-                                p.status_online
-                            } else {
-                                p.status_idle
-                            })),
-                        text(&self.net_status).size(11).color(p.text_secondary),
+                        Icon::Signal.view(18.0, p.status_online),
+                        button(
+                            column![
+                                text("Voice Connected")
+                                    .size(14)
+                                    .font(SEMIBOLD)
+                                    .color(p.status_online)
+                                    .wrapping(text::Wrapping::None),
+                                text(truncate_label(&format!("{vc_name} / {sp_name}"), 26))
+                                    .size(12)
+                                    .color(p.text_muted)
+                                    .wrapping(text::Wrapping::None),
+                            ]
+                            .spacing(1),
+                        )
+                        .width(Length::Fill)
+                        .padding([2, 4])
+                        .on_press(Message::OpenVoiceStage)
+                        .style(ghost_button(p, false)),
+                        button(Icon::PhoneOff.view(17.0, p.danger))
+                            .width(32)
+                            .height(32)
+                            .padding(0)
+                            .on_press(Message::LeaveVoiceChannel)
+                            .style(icon_danger_toggle(p, true)),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
-                .style(panel_style(p.bg_surface, Some(p.border), 999.0)),
-                text_input("Search (FTS5)...", &self.search_query)
-                    .on_input(Message::SearchQueryChanged)
-                    .width(175)
-                    .size(12)
-                    .padding([6, 10])
-                    .style(themed_input(p)),
-                button(Icon::Users.view(
-                    16.0,
-                    if self.config.general.show_member_list {
-                        p.text_primary
-                    } else {
-                        p.text_muted
-                    },
-                ))
-                .on_press(Message::ToggleMemberList)
-                .style(ghost_button(p, self.config.general.show_member_list))
-                .padding([6, 8]),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(10),
-        )
-        .height(Length::Fixed(54.0))
-        .center_y(Length::Fixed(54.0))
-        .padding([0, 18])
-        .width(Length::Fill)
-        .style(panel_style(p.bg_chat, None, 0.0));
-
-        let is_searching = !self.search_query.trim().is_empty();
-        let display_list: &[ChatMessage] = if is_searching {
-            &self.search_results
-        } else {
-            &self.messages
-        };
-
-        let mut feed = Column::new().spacing(2).padding([12, 18]);
-
-        if is_searching {
-            feed = feed.push(
-                container(
                     row![
-                        Icon::Search.view(14.0, p.accent),
-                        text(format!(
-                            "Search results for \"{}\" ({} match(es))",
-                            self.search_query,
-                            self.search_results.len()
-                        ))
-                        .size(12)
-                        .color(p.text_primary),
-                        horizontal_space(),
-                        button(text("Clear").size(11))
-                            .on_press(Message::ClearSearch)
-                            .style(ghost_button(p, false))
-                            .padding([3, 8]),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([8, 12])
-                .width(Length::Fill)
-                .style(panel_style(p.bg_surface, Some(p.border), p.radius)),
-            );
-        }
-
-        if display_list.is_empty() {
-            feed = feed.push(
-                container(
-                    column![
-                        text(if is_searching {
-                            "No matching messages"
+                        button(
+                            row![
+                                Icon::Monitor.view(
+                                    15.0,
+                                    if self.is_sharing_screen {
+                                        Color::WHITE
+                                    } else {
+                                        p.text_primary
+                                    },
+                                ),
+                                text("Screen").size(12).font(SEMIBOLD),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([6, 8])
+                        .on_press(if self.is_sharing_screen {
+                            Message::StopScreenShare
                         } else {
-                            "Welcome to the start of the channel"
+                            Message::OpenSharePicker
                         })
-                        .size(17)
-                        .color(p.text_primary),
-                        text(if is_searching {
-                            "Try a different keyword."
-                        } else {
-                            "Messages, files, and reactions sync encrypted directly between peers."
-                        })
-                        .size(13)
-                        .color(p.text_muted),
-                    ]
-                    .spacing(4),
-                )
-                .padding([28, 8]),
-            );
-        } else {
-            for (idx, msg) in display_list.iter().enumerate() {
-                // Seamless Discord-style grouping: collapse header if same author within 5 mins & no reply!
-                let grouped = if idx > 0 && msg.reply_to.is_none() && !is_searching {
-                    let prev = &display_list[idx - 1];
-                    prev.author_id == msg.author_id
-                        && (msg.created_at_ms - prev.created_at_ms).abs() < 300_000
-                } else {
-                    false
-                };
-                feed = feed.push(self.view_message_row(msg, grouped, p));
-            }
-        }
-
-        // Composer section
-        let mut composer_area = Column::new().spacing(6).padding([8, 18]);
-
-        // Live typing indicator bar
-        if let Some(ref cid) = self.active_channel_id {
-            let typers: Vec<String> = self
-                .typing_peers
-                .iter()
-                .filter(|((c, _), _)| c == cid)
-                .map(|((_, uid), _)| self.display_name_for(*uid))
-                .collect();
-            if !typers.is_empty() {
-                let label = if typers.len() == 1 {
-                    format!("{} is typing...", typers[0])
-                } else {
-                    format!("{} are typing...", typers.join(", "))
-                };
-                composer_area = composer_area.push(
-                    text(label).size(11).color(p.text_muted),
-                );
-            }
-        }
-
-        // Emoji Picker Popover
-        if self.emoji_picker_target.is_some() {
-            let mut grid = Column::new().spacing(4);
-            for chunk in QUICK_EMOJIS.chunks(8) {
-                let mut r = Row::new().spacing(4);
-                for &em in chunk {
-                    r = r.push(
-                        button(text(em).size(16))
-                            .on_press(Message::InsertComposerEmoji(em.into()))
-                            .style(ghost_button(p, false))
-                            .padding([4, 7]),
-                    );
-                }
-                grid = grid.push(r);
-            }
-            composer_area = composer_area.push(
-                container(
-                    column![
-                        row![
-                            text("Pick an Emoji").size(12).color(p.text_secondary),
-                            horizontal_space(),
-                            button(Icon::Close.view(13.0, p.text_muted))
-                                .on_press(Message::ToggleEmojiPicker(None))
-                                .style(ghost_button(p, false))
-                                .padding([2, 4]),
-                        ]
-                        .align_y(Alignment::Center),
-                        grid,
+                        .style(surface_button(p, self.is_sharing_screen)),
+                        button(
+                            row![
+                                Icon::Volume.view(15.0, p.text_primary),
+                                text("Stage").size(12).font(SEMIBOLD),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([6, 8])
+                        .on_press(Message::OpenVoiceStage)
+                        .style(surface_button(p, self.screen == ActiveScreen::VoiceStage)),
                     ]
                     .spacing(6),
-                )
-                .padding(10)
-                .style(elevated_card_style(p.bg_surface, p.border, p.radius)),
-            );
-        }
+                ]
+                .spacing(8),
+            )
+            .padding([10, 10])
+            .width(Length::Fill);
 
-        if let Some(ref reply_id) = self.replying_to {
-            let preview = self
-                .messages
-                .iter()
-                .find(|m| &m.id == reply_id)
-                .map(|m| {
-                    format!(
-                        "Replying to {}: {}",
-                        self.display_name_for(m.author_id),
-                        m.content
-                    )
-                })
-                .unwrap_or_else(|| "Replying to message...".into());
-            composer_area = composer_area.push(
-                container(
-                    row![
-                        Icon::Reply.view(13.0, p.accent),
-                        text(preview).size(12).color(p.text_secondary),
-                        horizontal_space(),
-                        button(Icon::Close.view(13.0, p.text_muted))
-                            .on_press(Message::CancelReply)
-                            .style(ghost_button(p, false))
-                            .padding([2, 5]),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([6, 10])
-                .width(Length::Fill)
-                .style(panel_style(p.bg_surface, Some(p.border), p.radius)),
-            );
-        }
-
-        if self.editing_message_id.is_some() {
-            composer_area = composer_area.push(
-                container(
-                    row![
-                        Icon::Edit.view(13.0, p.accent),
-                        text("Editing message — press Enter to save or Esc to cancel")
-                            .size(12)
-                            .color(p.accent),
-                        horizontal_space(),
-                        button(text("Cancel").size(11))
-                            .on_press(Message::CancelEdit)
-                            .style(ghost_button(p, false))
-                            .padding([2, 7]),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([6, 10])
-                .width(Length::Fill)
-                .style(panel_style(p.bg_surface, Some(p.border), p.radius)),
-            );
-        }
-
-        if !self.pending_attachments.is_empty() {
-            let mut att_row = Row::new().spacing(8);
-            for (idx, att) in self.pending_attachments.iter().enumerate() {
-                att_row = att_row.push(
-                    container(
-                        row![
-                            Icon::Paperclip.view(13.0, p.accent),
-                            text(format!(
-                                "{} ({:.1} KB)",
-                                att.filename,
-                                att.size_bytes as f64 / 1024.0
-                            ))
-                            .size(11)
-                            .color(p.text_primary),
-                            button(Icon::Close.view(12.0, p.text_muted))
-                                .on_press(Message::RemovePendingAttachment(idx))
-                                .style(ghost_button(p, false))
-                                .padding([2, 4]),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([5, 9])
-                    .style(panel_style(p.bg_surface, Some(p.border), p.radius)),
-                );
-            }
-            composer_area = composer_area.push(att_row);
-        }
-
-        let placeholder = format!("Message #{ch_name}...");
-        let composer_pill = container(
-            row![
-                button(Icon::Paperclip.view(17.0, p.text_secondary))
-                    .on_press(Message::PickAttachment)
-                    .style(ghost_button(p, false))
-                    .padding([7, 9]),
-                text_input(&placeholder, &self.composer_text)
-                    .on_input(Message::ComposerChanged)
-                    .on_submit(Message::SendMessage)
-                    .size(self.active_theme.typography.base_size)
-                    .padding([9, 6])
-                    .width(Length::Fill)
-                    .style(transparent_input(p)),
-                button(Icon::Smile.view(17.0, p.text_secondary))
-                    .on_press(Message::ToggleEmojiPicker(None))
-                    .style(ghost_button(p, self.emoji_picker_target == Some(None)))
-                    .padding([7, 9]),
-                button(Icon::Send.view(16.0, Color::WHITE))
-                    .on_press(Message::SendMessage)
-                    .style(primary_button(p))
-                    .padding([8, 12]),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 8])
-        .width(Length::Fill)
-        .style(panel_style(p.bg_surface, Some(p.border), p.radius + 2.0));
-
-        composer_area = composer_area.push(composer_pill);
-
-        container(
-            column![
-                top_bar,
+            col = col.push(voice_panel);
+            col = col.push(
                 container(text(""))
                     .width(Length::Fill)
                     .height(Length::Fixed(1.0))
                     .style(divider_style(p.border)),
-                scrollable(feed).height(Length::Fill),
-                composer_area,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(panel_style(p.bg_chat, None, 0.0))
-        .into()
-    }
-
-    fn view_message_row<'a>(
-        &'a self,
-        msg: &'a ChatMessage,
-        grouped: bool,
-        p: Palette,
-    ) -> Element<'a, Message> {
-        let author_name = self.display_name_for(msg.author_id);
-        let is_mine = msg.author_id == self.identity.user_id();
-        let is_owner = self
-            .active_space()
-            .map_or(false, |s| s.owner_id == msg.author_id);
-        let time_str = Local
-            .timestamp_millis_opt(msg.created_at_ms)
-            .single()
-            .map(|dt| dt.format("%H:%M").to_string())
-            .unwrap_or_default();
-        let edited_tag = if msg.edited_at_ms.is_some() {
-            " (edited)"
-        } else {
-            ""
-        };
-        let avatar_blob = self
-            .profiles
-            .get(&msg.author_id)
-            .and_then(|pr| pr.avatar_blob.as_ref());
-
-        let mut content_col = Column::new().spacing(4).width(Length::Fill);
-
-        if let Some(ref reply_id) = msg.reply_to {
-            let reply_snippet = self
-                .messages
-                .iter()
-                .find(|m| &m.id == reply_id)
-                .map(|m| {
-                    format!(
-                        "{}: {}",
-                        self.display_name_for(m.author_id),
-                        m.content.chars().take(72).collect::<String>()
-                    )
-                })
-                .unwrap_or_else(|| "Replied to earlier message".into());
-            content_col = content_col.push(
-                row![
-                    Icon::Reply.view(12.0, p.text_muted),
-                    text(reply_snippet).size(11).color(p.text_muted),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
             );
         }
 
-        // Action icons row (subtle right-aligned controls)
-        let mut actions = row![
-            button(Icon::Smile.view(13.0, p.text_muted))
-                .on_press(Message::ToggleEmojiPicker(Some(msg.id.clone())))
-                .style(ghost_button(p, false))
-                .padding([3, 5]),
-            button(Icon::Reply.view(13.0, p.text_muted))
-                .on_press(Message::StartReply(msg.id.clone()))
-                .style(ghost_button(p, false))
-                .padding([3, 5]),
-        ]
-        .spacing(2);
-
-        if is_mine {
-            actions = actions
-                .push(
-                    button(Icon::Edit.view(13.0, p.text_muted))
-                        .on_press(Message::StartEdit(msg.id.clone(), msg.content.clone()))
-                        .style(ghost_button(p, false))
-                        .padding([3, 5]),
-                )
-                .push(
-                    button(Icon::Trash.view(13.0, p.danger))
-                        .on_press(Message::DeleteMessage(msg.id.clone()))
-                        .style(ghost_button(p, false))
-                        .padding([3, 5]),
-                );
-        }
-
-        let mut actions_opt = Some(actions);
-
-        if !grouped {
-            let mut name_row = Row::new().spacing(6).align_y(Alignment::Center);
-            name_row = name_row.push(
-                button(text(author_name).size(14).color(user_accent_color(msg.author_id)))
-                    .on_press(Message::OpenOverlay(ActiveOverlay::ProfilePopout(
-                        msg.author_id,
-                    )))
-                    .style(ghost_button(p, false))
-                    .padding([0, 2]),
-            );
-            if is_owner {
-                name_row = name_row.push(Icon::Crown.view(12.0, p.status_idle));
-            }
-            name_row = name_row
-                .push(
-                    text(format!("{time_str}{edited_tag}"))
-                        .size(11)
-                        .color(p.text_muted),
-                )
-                .push(horizontal_space());
-            if let Some(act) = actions_opt.take() {
-                name_row = name_row.push(act);
-            }
-            content_col = content_col.push(name_row);
-        }
-
-        // Rich Markdown body scaled to theme base font size!
-        if !msg.content.is_empty() {
-            let body_elem: Element<'a, Message> =
-                if let Some(items) = self.markdown_cache.get(&msg.id) {
-                    let md_settings = markdown::Settings::with_text_size(
-                        self.active_theme.typography.base_size,
-                        self.theme(),
-                    );
-                    markdown::view(items, md_settings)
-                        .map(Message::MarkdownLinkClicked)
-                        .into()
-                } else {
-                    text(&msg.content)
-                        .size(self.active_theme.typography.base_size)
-                        .color(p.text_primary)
-                        .into()
-                };
-            if grouped {
-                let mut r = row![body_elem, horizontal_space()]
-                    .spacing(8)
-                    .align_y(Alignment::Start);
-                if let Some(act) = actions_opt.take() {
-                    r = r.push(act);
-                }
-                content_col = content_col.push(r);
-            } else {
-                content_col = content_col.push(body_elem);
-            }
-        }
-
-        // Inline image previews + P2P file attachment cards!
-        if !msg.attachments.is_empty() {
-            let mut att_col = Column::new().spacing(6);
-            for att in &msg.attachments {
-                if att.is_image() {
-                    if let Some(handle) = self.image_cache.get(&att.hash) {
-                        att_col = att_col.push(
-                            button(
-                                container(
-                                    image(handle.clone())
-                                        .width(Length::Fixed(340.0))
-                                        .content_fit(ContentFit::Contain),
-                                )
-                                .style(panel_style(p.bg_surface, Some(p.border), p.radius))
-                                .clip(true),
-                            )
-                            .padding(0)
-                            .on_press(Message::OpenOverlay(ActiveOverlay::ImageLightbox {
-                                hash: att.hash.clone(),
-                                filename: att.filename.clone(),
-                            }))
-                            .style(ghost_button(p, false)),
-                        );
-                        continue;
-                    }
-                }
-                let cached = self.blobs.exists(&att.hash);
-                let label = if cached {
-                    format!(
-                        "{} ({:.1} KB • Ready)",
-                        att.filename,
-                        att.size_bytes as f64 / 1024.0
-                    )
-                } else {
-                    format!(
-                        "Download P2P: {} ({:.1} KB)",
-                        att.filename,
-                        att.size_bytes as f64 / 1024.0
-                    )
-                };
-                att_col = att_col.push(
-                    button(
-                        row![
-                            if cached {
-                                Icon::Paperclip.view(14.0, p.accent)
-                            } else {
-                                Icon::Download.view(14.0, p.accent)
-                            },
-                            text(label).size(12),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press(Message::FetchAttachmentBlob(att.hash.clone()))
-                    .style(surface_button(p, false))
-                    .padding([6, 12]),
-                );
-            }
-            content_col = content_col.push(att_col);
-        }
-
-        // Emoji reaction pills
-        if !msg.reactions.is_empty() {
-            let mut react_row = Row::new().spacing(6);
-            let me = self.identity.user_id();
-            for (emoji, users) in &msg.reactions {
-                let reacted = users.contains(&me);
-                react_row = react_row.push(
-                    button(text(format!("{emoji} {}", users.len())).size(12))
-                        .on_press(Message::ToggleReaction(msg.id.clone(), emoji.clone()))
-                        .style(reaction_pill(p, reacted))
-                        .padding([3, 9]),
-                );
-            }
-            content_col = content_col.push(react_row);
-        }
-
-        let compact = self.active_theme.layout.density == MessageDensity::Compact;
-        let left_gutter: Element<'a, Message> = if compact {
-            container(
-                text(if grouped {
-                    String::new()
-                } else {
-                    time_str.clone()
-                })
-                .size(10)
-                .color(p.text_muted),
+        let status_subtitle = if !self.profile_draft.custom_status_text.trim().is_empty() {
+            format!(
+                "{} {}",
+                self.profile_draft.custom_status_emoji, self.profile_draft.custom_status_text
             )
-            .width(Length::Fixed(42.0))
-            .into()
-        } else if grouped {
-            container(text("")).width(Length::Fixed(40.0)).into()
+            .trim()
+            .to_string()
         } else {
-            button(self.view_avatar(msg.author_id, avatar_blob, 38.0, false, p))
-                .padding(0)
-                .on_press(Message::OpenOverlay(ActiveOverlay::ProfilePopout(
-                    msg.author_id,
-                )))
-                .style(ghost_button(p, false))
-                .into()
+            self.profile_draft.presence.label().to_string()
         };
 
-        let top_pad = if grouped || compact { 2.0 } else { 10.0 };
-        container(
-            row![left_gutter, content_col]
-                .spacing(12)
-                .align_y(Alignment::Start),
-        )
-        .padding(Padding {
-            top: top_pad,
-            right: 8.0,
-            bottom: 2.0,
-            left: 4.0,
-        })
-        .width(Length::Fill)
-        .into()
-    }
+        let my_avatar = self.view_avatar_status(
+            self.identity.user_id(),
+            self.profile_draft.avatar_blob.as_ref(),
+            36.0,
+            p.bg_surface,
+            p,
+        );
 
-    // -----------------------------------------------------------------------
-    // VOICE & SCREEN SHARE STAGE VIEW
-    // -----------------------------------------------------------------------
-    fn view_voice_stage(&self, p: Palette) -> Element<'_, Message> {
-        let vc_name = self
-            .active_voice_channel
-            .as_ref()
-            .and_then(|cid| self.channels.iter().find(|c| &c.id == cid))
-            .map(|c| c.name.as_str())
-            .unwrap_or("Voice Stage");
-
-        let mut peer_list: Vec<VoiceParticipantState> = self
-            .voice_participants
-            .values()
-            .filter(|vp| vp.channel_id == self.active_voice_channel)
-            .cloned()
-            .collect();
-        peer_list.sort_by_key(|vp| vp.user_id);
-
-        let top_bar = container(
+        let user_bar = container(
             row![
-                Icon::Volume.view(18.0, p.status_online),
-                text(vc_name).size(16).color(p.text_primary),
-                container(
-                    text(format!("{} in call", peer_list.len() + 1))
-                        .size(11)
-                        .color(p.text_secondary),
-                )
-                .padding([3, 9])
-                .style(panel_style(p.bg_surface, Some(p.border), 999.0)),
-                horizontal_space(),
                 button(
                     row![
-                        Icon::Hash.view(13.0, p.text_primary),
-                        text("Open Text Chat").size(12),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::CloseSettings)
-                .style(surface_button(p, false))
-                .padding([6, 12]),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .padding([12, 18])
-        .width(Length::Fill)
-        .style(panel_style(p.bg_rail, None, 0.0));
-
-        let mut stage_col = Column::new().spacing(16).padding(18).width(Length::Fill);
-
-        // Active live streams bar (switch between multiple simultaneous streams!)
-        let active_streams: Vec<(UserId, String)> = peer_list
-            .iter()
-            .filter(|vp| vp.sharing_screen)
-            .map(|vp| {
-                (
-                    vp.user_id,
-                    vp.stream_title
-                        .clone()
-                        .unwrap_or_else(|| format!("{}'s Screen", self.display_name_for(vp.user_id))),
-                )
-            })
-            .collect();
-
-        if !active_streams.is_empty() {
-            let mut strip = Row::new().spacing(8).align_y(Alignment::Center);
-            strip = strip.push(text("ACTIVE STREAMS:").size(11).color(p.text_muted));
-            for (uid, title) in &active_streams {
-                let watching = self.watching_broadcaster == Some(*uid);
-                strip = strip.push(
-                    button(
-                        row![
-                            container(text("LIVE").size(9).color(Color::WHITE))
-                                .padding([2, 5])
-                                .style(pill_badge_style(p.danger)),
-                            text(format!("{} — {}", self.display_name_for(*uid), title)).size(12),
+                        my_avatar,
+                        column![
+                            text(truncate_label(&self.profile_draft.display_name, 16))
+                                .size(14)
+                                .font(SEMIBOLD)
+                                .color(p.text_primary)
+                                .wrapping(text::Wrapping::None),
+                            text(truncate_label(&status_subtitle, 18))
+                                .size(12)
+                                .color(p.text_muted)
+                                .wrapping(text::Wrapping::None),
                         ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press(if watching {
-                        Message::StopWatchingStream
-                    } else {
-                        Message::WatchRemoteStream(*uid)
-                    })
-                    .style(surface_button(p, watching))
-                    .padding([6, 10]),
-                );
-            }
-            stage_col = stage_col.push(strip);
-        }
-
-        // Live Screen Share Video Theater (either watching a friend or previewing our own Go Live!)
-        if self.watching_broadcaster.is_some() || self.is_sharing_screen {
-            let (title, stats_text, hop_badge) = if let Some(b_uid) = self.watching_broadcaster {
-                let b_name = self.display_name_for(b_uid);
-                let stats = self
-                    .active_video_frame
-                    .as_ref()
-                    .map(|(_, f)| {
-                        format!(
-                            "{}×{} • {:.0} FPS • {} kbps",
-                            f.width, f.height, f.fps_estimate, f.bitrate_kbps
-                        )
-                    })
-                    .unwrap_or_else(|| "Waiting for H.264 keyframe...".into());
-                let hop = if self.watching_hop_count >= 2 {
-                    "2-Hop Peer Relay"
-                } else {
-                    "Direct P2P"
-                };
-                (format!("Watching {b_name}"), stats, hop.to_string())
-            } else {
-                let title = self
-                    .my_stream_title
-                    .clone()
-                    .unwrap_or_else(|| "Your Screen Share".into());
-                let stats = self
-                    .active_video_frame
-                    .as_ref()
-                    .map(|(_, f)| {
-                        format!(
-                            "{}×{} • {:.0} FPS • {} kbps",
-                            f.width, f.height, f.fps_estimate, f.bitrate_kbps
-                        )
-                    })
-                    .unwrap_or_else(|| "Encoding H.264...".into());
-                let relay_info = if self.my_stream_relay_active {
-                    format!("{} Viewers (2-Hop Relay Tree)", self.my_stream_viewers)
-                } else {
-                    format!("{} Viewer(s) (Direct P2P)", self.my_stream_viewers)
-                };
-                (format!("Live: {title}"), stats, relay_info)
-            };
-
-            let video_area: Element<'_, Message> = if let Some((ref handle, _)) = self.active_video_frame {
-                image(handle.clone())
-                    .width(Length::Fill)
-                    .height(if self.stream_fullscreen {
-                        Length::Fill
-                    } else {
-                        Length::Fixed(420.0)
-                    })
-                    .content_fit(ContentFit::Contain)
-                    .into()
-            } else {
-                container(
-                    column![
-                        Icon::Monitor.view(36.0, p.text_muted),
-                        text("Connecting H.264 P2P video stream...")
-                            .size(14)
-                            .color(p.text_muted),
+                        .spacing(0),
                     ]
-                    .spacing(10)
-                    .align_x(Alignment::Center),
+                    .spacing(9)
+                    .align_y(Alignment::Center),
                 )
                 .width(Length::Fill)
-                .height(Length::Fixed(360.0))
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .into()
-            };
-
-            let stream_controls = row![
-                container(text("LIVE").size(10).color(Color::WHITE))
-                    .padding([3, 7])
-                    .style(pill_badge_style(p.danger)),
-                text(title).size(13).color(p.text_primary),
-                container(text(stats_text).size(11).color(p.text_secondary))
-                    .padding([3, 8])
-                    .style(panel_style(p.bg_chat, Some(p.border), 999.0)),
-                container(text(hop_badge).size(11).color(p.status_online))
-                    .padding([3, 8])
-                    .style(panel_style(p.bg_chat, Some(p.border), 999.0)),
-                horizontal_space(),
-                if self.watching_broadcaster.is_some() {
-                    row![
-                        Icon::Volume.view(14.0, p.text_secondary),
-                        slider(0.0..=1.5, self.stream_volume, Message::StreamVolumeChanged)
-                            .step(0.05_f32)
-                            .width(90),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                } else {
-                    row![]
-                },
-                button(if self.stream_fullscreen {
-                    Icon::Minimize.view(15.0, p.text_primary)
-                } else {
-                    Icon::Maximize.view(15.0, p.text_primary)
-                })
-                .on_press(Message::ToggleStreamFullscreen)
-                .style(surface_button(p, false))
-                .padding([6, 8]),
+                .padding([4, 4])
+                .on_press(Message::OpenOverlay(ActiveOverlay::ProfilePopout {
+                    user_id: self.identity.user_id(),
+                    anchor: ProfilePopoutAnchor::BottomLeft,
+                }))
+                .style(ghost_button(p, false)),
                 button(
-                    text(if self.watching_broadcaster.is_some() {
-                        "Stop Watching"
+                    container(if self.self_muted {
+                        Icon::MicOff.view(17.0, p.danger)
                     } else {
-                        "Stop Sharing"
+                        Icon::Mic.view(17.0, p.text_secondary)
                     })
-                    .size(12),
+                    .center(Length::Fill),
                 )
-                .on_press(if self.watching_broadcaster.is_some() {
-                    Message::StopWatchingStream
-                } else {
-                    Message::StopScreenShare
-                })
-                .style(danger_button(p))
-                .padding([6, 12]),
+                .width(32)
+                .height(32)
+                .padding(0)
+                .on_press(Message::ToggleSelfMute)
+                .style(icon_danger_toggle(p, self.self_muted)),
+                button(
+                    container(if self.self_deafened {
+                        Icon::HeadphonesOff.view(17.0, p.danger)
+                    } else {
+                        Icon::Headphones.view(17.0, p.text_secondary)
+                    })
+                    .center(Length::Fill),
+                )
+                .width(32)
+                .height(32)
+                .padding(0)
+                .on_press(Message::ToggleSelfDeafen)
+                .style(icon_danger_toggle(p, self.self_deafened)),
+                button(
+                    container(Icon::Settings.view(17.0, p.text_secondary)).center(Length::Fill),
+                )
+                .width(32)
+                .height(32)
+                .padding(0)
+                .on_press(Message::OpenSettings(SettingsTab::Account))
+                .style(icon_button(p)),
             ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+            .align_y(Alignment::Center)
+            .spacing(2),
+        )
+        .height(Length::Fixed(54.0))
+        .center_y(Length::Fixed(54.0))
+        .padding([0, 8])
+        .width(Length::Fill);
 
-            let theater_card = container(
-                column![video_area, container(stream_controls).padding([10, 12])].spacing(0),
-            )
+        container(col.push(user_bar))
             .width(Length::Fill)
-            .height(if self.stream_fullscreen {
-                Length::Fill
-            } else {
-                Length::Shrink
-            })
-            .style(elevated_card_style(Color::from_rgb(0.03, 0.03, 0.05), p.border, p.radius + 2.0));
+            .clip(true)
+            .style(floating_dock_style(p))
+            .into()
+    }
 
-            stage_col = stage_col.push(theater_card);
-        }
-
-        // Participant Avatar Tiles with Live Speaking Rings & Per-User Volume Controls
-        if !self.stream_fullscreen {
-            let mut tiles = Row::new().spacing(14);
-            // Self tile
-            let my_tile = container(
-                column![
-                    self.view_avatar(
-                        self.identity.user_id(),
-                        self.profile_draft.avatar_blob.as_ref(),
-                        68.0,
-                        self.self_speaking,
-                        p,
-                    ),
-                    text(&self.profile_draft.display_name)
-                        .size(14)
-                        .color(p.text_primary),
-                    row![
-                        if self.self_muted {
-                            container(text("Muted").size(10).color(p.danger))
-                                .padding([2, 7])
-                                .style(panel_style(p.bg_chat, Some(p.danger), 999.0))
-                        } else if self.self_speaking {
-                            container(text("Speaking").size(10).color(p.status_online))
-                                .padding([2, 7])
-                                .style(panel_style(p.bg_chat, Some(p.status_online), 999.0))
-                        } else {
-                            container(text("You • Opus 48k").size(10).color(p.text_muted))
-                                .padding([2, 7])
-                                .style(panel_style(p.bg_chat, Some(p.border), 999.0))
-                        }
+    // -----------------------------------------------------------------------
+    // HOME -> FRIENDS VIEW
+    // -----------------------------------------------------------------------
+    fn view_friends(&self, p: Palette) -> Element<'_, Message> {
+        let header = container(
+            row![
+                Icon::Users.view(20.0, p.text_muted),
+                text("Friends")
+                    .size(16)
+                    .font(SEMIBOLD)
+                    .color(p.text_primary),
+                container(text(""))
+                    .width(Length::Fixed(1.0))
+                    .height(Length::Fixed(24.0))
+                    .style(divider_style(Color::from_rgb8(0x3F, 0x41, 0x47))),
+                button(
+                    column![
+                        text("Online").size(14).font(SEMIBOLD),
+                        container(text(""))
+                            .width(Length::Fixed(34.0))
+                            .height(Length::Fixed(2.0))
+                            .style(divider_style(if self.friends_tab == FriendsTab::Online {
+                                p.accent
+                            } else {
+                                Color::TRANSPARENT
+                            })),
                     ]
-                    .spacing(6),
-                ]
-                .spacing(10)
-                .align_x(Alignment::Center),
-            )
-            .width(Length::Fixed(215.0))
-            .padding(18)
-            .center_x(Length::Fixed(215.0))
-            .style(speaking_tile_style(p, self.self_speaking));
-            tiles = tiles.push(my_tile);
-
-            // Remote peer tiles
-            for vp in &peer_list {
-                let peer_uid = vp.user_id;
-                let speaking = self.speaking_peers.contains(&peer_uid);
-                let peer_vol = self.voice_engine.get_peer_volume(peer_uid);
-                let peer_muted = self.voice_engine.is_peer_muted(peer_uid);
-                let avatar_blob = self
-                    .profiles
-                    .get(&peer_uid)
-                    .and_then(|pr| pr.avatar_blob.as_ref());
-
-                let mut tile_col = column![
-                    self.view_avatar(peer_uid, avatar_blob, 68.0, speaking, p),
-                    text(self.display_name_for(peer_uid))
-                        .size(14)
-                        .color(p.text_primary),
+                    .spacing(2)
+                    .align_x(Alignment::Center),
+                )
+                .padding([4, 10])
+                .on_press(Message::SelectFriendsTab(FriendsTab::Online))
+                .style(friends_tab_button(p, self.friends_tab == FriendsTab::Online)),
+                button(
+                    column![
+                        text("All").size(14).font(SEMIBOLD),
+                        container(text(""))
+                            .width(Length::Fixed(20.0))
+                            .height(Length::Fixed(2.0))
+                            .style(divider_style(if self.friends_tab == FriendsTab::All {
+                                p.accent
+                            } else {
+                                Color::TRANSPARENT
+                            })),
+                    ]
+                    .spacing(2)
+                    .align_x(Alignment::Center),
+                )
+                .padding([4, 10])
+                .on_press(Message::SelectFriendsTab(FriendsTab::All))
+                .style(friends_tab_button(p, self.friends_tab == FriendsTab::All)),
+                button(text("Add Friend").size(14).font(SEMIBOLD))
+                    .padding([4, 10])
+                    .on_press(Message::SelectFriendsTab(FriendsTab::AddFriend))
+                    .style(add_friend_button(
+                        p,
+                        self.friends_tab == FriendsTab::AddFriend
+                    )),
+                horizontal_space(),
+                button(
                     row![
-                        button(if peer_muted {
-                            Icon::MicOff.view(13.0, p.danger)
-                        } else {
-                            Icon::Volume.view(13.0, p.text_secondary)
-                        })
-                        .on_press(Message::TogglePeerMute(peer_uid))
-                        .style(icon_danger_toggle(p, peer_muted))
-                        .padding([4, 6]),
-                        slider(0.0..=2.0, peer_vol, move |v| {
-                            Message::SetPeerVolume(peer_uid, v)
-                        })
-                        .step(0.05_f32)
-                        .width(105),
-                        text(format!("{:.0}%", peer_vol * 100.0))
-                            .size(10)
-                            .color(p.text_muted),
+                        Icon::Copy.view(14.0, p.text_primary),
+                        text("Copy My Friend ID").size(12).font(SEMIBOLD),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
-                ]
-                .spacing(10)
-                .align_x(Alignment::Center);
-
-                if vp.sharing_screen {
-                    let watching = self.watching_broadcaster == Some(peer_uid);
-                    tile_col = tile_col.push(
-                        button(
-                            row![
-                                Icon::Eye.view(13.0, Color::WHITE),
-                                text(if watching {
-                                    "Watching"
-                                } else {
-                                    "Watch Stream"
-                                })
-                                .size(11),
-                            ]
-                            .spacing(5)
-                            .align_y(Alignment::Center),
-                        )
-                        .on_press(if watching {
-                            Message::StopWatchingStream
-                        } else {
-                            Message::WatchRemoteStream(peer_uid)
-                        })
-                        .style(toned_button(
-                            p,
-                            if watching {
-                                ButtonTone::Success
-                            } else {
-                                ButtonTone::Primary
-                            },
-                        ))
-                        .padding([6, 12]),
-                    );
-                }
-
-                let tile = container(tile_col)
-                    .width(Length::Fixed(225.0))
-                    .padding(16)
-                    .center_x(Length::Fixed(225.0))
-                    .style(speaking_tile_style(p, speaking));
-                tiles = tiles.push(tile);
-            }
-
-            stage_col = stage_col.push(scrollable(tiles).direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::default(),
-            )));
-        }
-
-        // Bottom Floating Call Control Dock
-        let call_dock = container(
-            row![
-                button(
-                    row![
-                        if self.self_muted {
-                            Icon::MicOff.view(18.0, Color::WHITE)
-                        } else {
-                            Icon::Mic.view(18.0, p.text_primary)
-                        },
-                        text(if self.self_muted { "Unmute" } else { "Mute" }).size(13),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
                 )
-                .on_press(Message::ToggleSelfMute)
-                .style(toned_button(
-                    p,
-                    if self.self_muted {
-                        ButtonTone::Danger
-                    } else {
-                        ButtonTone::Surface
-                    },
-                ))
-                .padding([10, 16]),
-                button(
-                    row![
-                        if self.self_deafened {
-                            Icon::HeadphonesOff.view(18.0, Color::WHITE)
-                        } else {
-                            Icon::Headphones.view(18.0, p.text_primary)
-                        },
-                        text(if self.self_deafened {
-                            "Undeafen"
-                        } else {
-                            "Deafen"
-                        })
-                        .size(13),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::ToggleSelfDeafen)
-                .style(toned_button(
-                    p,
-                    if self.self_deafened {
-                        ButtonTone::Danger
-                    } else {
-                        ButtonTone::Surface
-                    },
-                ))
-                .padding([10, 16]),
-                button(
-                    row![
-                        if self.is_sharing_screen {
-                            Icon::MonitorOff.view(18.0, Color::WHITE)
-                        } else {
-                            Icon::Monitor.view(18.0, Color::WHITE)
-                        },
-                        text(if self.is_sharing_screen {
-                            "Stop Sharing"
-                        } else {
-                            "Go Live / Share Screen"
-                        })
-                        .size(13),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(if self.is_sharing_screen {
-                    Message::StopScreenShare
-                } else {
-                    Message::OpenSharePicker
-                })
-                .style(toned_button(
-                    p,
-                    if self.is_sharing_screen {
-                        ButtonTone::Success
-                    } else {
-                        ButtonTone::Primary
-                    },
-                ))
-                .padding([10, 18]),
-                button(
-                    row![
-                        Icon::PhoneOff.view(18.0, Color::WHITE),
-                        text("Disconnect").size(13),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::LeaveVoiceChannel)
-                .style(danger_button(p))
-                .padding([10, 18]),
+                .padding([6, 12])
+                .on_press(Message::CopyMyFriendCode)
+                .style(surface_button(p, false)),
             ]
             .spacing(12)
             .align_y(Alignment::Center),
         )
-        .padding([14, 18])
-        .width(Length::Fill)
-        .center_x(Length::Fill)
-        .style(panel_style(p.bg_rail, None, 0.0));
+        .height(Length::Fixed(48.0))
+        .center_y(Length::Fixed(48.0))
+        .padding([0, 16])
+        .width(Length::Fill);
 
-        container(
-            column![
-                top_bar,
-                scrollable(stage_col).height(Length::Fill),
-                call_dock,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(panel_style(p.bg_chat, None, 0.0))
-        .into()
-    }
+        let tab_glide = if self.config.general.reduced_motion {
+            0.0
+        } else {
+            self.tab_anim
+                .interpolate_with(|t| (1.0 - t) * 10.0, self.anim_now)
+        };
 
-    // -----------------------------------------------------------------------
-    // RIGHT MEMBER LIST
-    // -----------------------------------------------------------------------
-    fn view_member_list(&self, p: Palette) -> Element<'_, Message> {
-        let header = container(
-            row![
-                Icon::Users.view(15.0, p.text_muted),
-                text(format!("Members • {}", self.members.len()))
-                    .size(13)
-                    .color(p.text_secondary),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .height(Length::Fixed(54.0))
-        .center_y(Length::Fixed(54.0))
-        .padding([0, 14])
-        .width(Length::Fill)
-        .style(panel_style(p.bg_sidebar, None, 0.0));
-
-        let mut col = Column::new().spacing(4).padding([10, 10]);
-
-        for role_group in [Role::Owner, Role::Admin, Role::Member] {
-            let group_members: Vec<_> = self
-                .members
-                .iter()
-                .filter(|m| m.role == role_group)
-                .collect();
-            if group_members.is_empty() {
-                continue;
-            }
-            col = col.push(
-                container(
-                    text(format!(
-                        "{} — {}",
-                        role_group.label().to_uppercase(),
-                        group_members.len()
-                    ))
-                    .size(10)
-                    .color(p.text_muted),
-                )
-                .padding(Padding {
-                    top: 10.0,
-                    right: 6.0,
-                    bottom: 4.0,
-                    left: 6.0,
-                }),
-            );
-            for member in group_members {
-                let profile = self.profiles.get(&member.user_id);
-                let name = self.display_name_for(member.user_id);
-                let presence = profile
-                    .map(|pr| pr.presence)
-                    .unwrap_or(PresenceStatus::Offline);
-                let custom_status = profile
-                    .map(|pr| pr.custom_status_text.as_str())
-                    .unwrap_or("");
-                let avatar_blob = profile.and_then(|pr| pr.avatar_blob.as_ref());
-                let dot = presence_color(presence, p);
-
-                let btn = button(
+        let main_pane: Element<'_, Message> = match self.friends_tab {
+            FriendsTab::AddFriend => {
+                let input_box = container(
                     row![
-                        self.view_avatar(member.user_id, avatar_blob, 32.0, false, p),
-                        column![
-                            row![
-                                text(name).size(13).color(p.text_primary),
-                                container(text(""))
-                                    .width(Length::Fixed(7.0))
-                                    .height(Length::Fixed(7.0))
-                                    .style(pill_badge_style(dot)),
-                            ]
-                            .spacing(5)
-                            .align_y(Alignment::Center),
-                            if !custom_status.is_empty() {
-                                text(custom_status).size(11).color(p.text_muted)
-                            } else {
-                                text(presence.label()).size(11).color(p.text_muted)
-                            }
-                        ]
-                        .spacing(1),
+                        text_input(
+                            "Paste a friend's chudcord://user/... code",
+                            &self.friend_ticket_input
+                        )
+                        .on_input(Message::FriendTicketInputChanged)
+                        .on_submit(Message::AddFriendDmSubmit)
+                        .size(15)
+                        .padding([10, 8])
+                        .width(Length::Fill)
+                        .style(transparent_input(p)),
+                        button(text("Send Friend Request").size(13).font(SEMIBOLD))
+                            .padding([8, 16])
+                            .on_press(Message::AddFriendDmSubmit)
+                            .style(primary_button(p)),
                     ]
-                    .spacing(10)
+                    .spacing(8)
                     .align_y(Alignment::Center),
                 )
+                .padding([6, 12])
                 .width(Length::Fill)
-                .padding([6, 8])
-                .on_press(Message::OpenOverlay(ActiveOverlay::ProfilePopout(
-                    member.user_id,
-                )))
-                .style(ghost_button(p, false));
+                .style(panel_style(
+                    Color::from_rgb8(0x1E, 0x1F, 0x22),
+                    Some(p.border),
+                    8.0,
+                ));
 
-                col = col.push(btn);
+                container(
+                    column![
+                        text("ADD FRIEND")
+                            .size(16)
+                            .font(SEMIBOLD)
+                            .color(p.text_primary),
+                        text("You can add friends with their ChudCord friend code (chudcord://user/...).")
+                            .size(14)
+                            .color(p.text_muted),
+                        input_box,
+                        container(text(""))
+                            .width(Length::Fill)
+                            .height(Length::Fixed(1.0))
+                            .style(divider_style(Color::from_rgb8(0x3F, 0x41, 0x47))),
+                        row![
+                            column![
+                                text("Your Friend Code")
+                                    .size(14)
+                                    .font(SEMIBOLD)
+                                    .color(p.text_primary),
+                                text("Share this code with friends so they can start an E2EE 1:1 DM with you.")
+                                    .size(13)
+                                    .color(p.text_muted),
+                            ]
+                            .spacing(2),
+                            horizontal_space(),
+                            button(
+                                row![
+                                    Icon::Copy.view(14.0, Color::WHITE),
+                                    text("Copy Code").size(13).font(SEMIBOLD),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([8, 16])
+                            .on_press(Message::CopyMyFriendCode)
+                            .style(primary_button(p)),
+                        ]
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(16),
+                )
+                .padding(Padding {
+                    top: 20.0 + tab_glide,
+                    right: 30.0,
+                    bottom: 20.0,
+                    left: 30.0,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+            }
+            FriendsTab::Online | FriendsTab::All => {
+                let only_online = self.friends_tab == FriendsTab::Online;
+                let list: Vec<_> = self
+                    .contacts
+                    .iter()
+                    .filter(|m| !only_online || self.presence_of(m.user_id) != PresenceStatus::Offline)
+                    .collect();
+
+                let heading = if only_online {
+                    format!("ONLINE — {}", list.len())
+                } else {
+                    format!("ALL FRIENDS — {}", list.len())
+                };
+
+                let mut col = Column::new()
+                    .spacing(0)
+                    .padding(Padding {
+                        top: 16.0 + tab_glide,
+                        right: 24.0,
+                        bottom: 16.0,
+                        left: 24.0,
+                    })
+                    .width(Length::Fill);
+                col = col.push(
+                    container(
+                        text(heading)
+                            .size(12)
+                            .font(SEMIBOLD)
+                            .color(p.text_muted),
+                    )
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 12.0,
+                        left: 0.0,
+                    }),
+                );
+
+                if list.is_empty() {
+                    col = col.push(
+                        container(
+                            column![
+                                text(if only_online {
+                                    "No one's around to play with Wumpus."
+                                } else {
+                                    "Wumpus is waiting on friends."
+                                })
+                                .size(16)
+                                .font(SEMIBOLD)
+                                .color(p.text_secondary),
+                                text("Join a server or add a friend to see people here.")
+                                    .size(14)
+                                    .color(p.text_muted),
+                            ]
+                            .spacing(6)
+                            .align_x(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([80, 20])
+                        .center_x(Length::Fill),
+                    );
+                } else {
+                    for m in list {
+                        let uid = m.user_id;
+                        let pr = self.profiles.get(&uid);
+                        let blob = pr.and_then(|x| x.avatar_blob.as_ref());
+                        let pres = self.presence_of(uid);
+                        let sub = pr
+                            .filter(|x| !x.custom_status_text.trim().is_empty())
+                            .map(|x| {
+                                format!("{} {}", x.custom_status_emoji, x.custom_status_text)
+                                    .trim()
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| pres.label().to_string());
+
+                        col = col.push(
+                            container(text(""))
+                                .width(Length::Fill)
+                                .height(Length::Fixed(1.0))
+                                .style(divider_style(Color::from_rgb8(0x3F, 0x41, 0x47))),
+                        );
+                        col = col.push(
+                            container(
+                                row![
+                                    self.view_avatar_status(uid, blob, 32.0, p.bg_chat, p),
+                                    column![
+                                        text(self.display_name_for(uid))
+                                            .size(16)
+                                            .font(SEMIBOLD)
+                                            .color(p.text_primary),
+                                        text(sub).size(13).color(p.text_muted),
+                                    ]
+                                    .spacing(1),
+                                    horizontal_space(),
+                                    button(
+                                        container(Icon::MessageSquare.view(17.0, p.text_secondary))
+                                            .center(Length::Fill),
+                                    )
+                                    .width(36)
+                                    .height(36)
+                                    .padding(0)
+                                    .on_press(Message::StartDmWith(uid))
+                                    .style(rail_button(p, false, Some(p.bg_hover))),
+                                    button(
+                                        container(Icon::Phone.view(17.0, p.text_secondary))
+                                            .center(Length::Fill),
+                                    )
+                                    .width(36)
+                                    .height(36)
+                                    .padding(0)
+                                    .on_press(Message::CallUser(uid))
+                                    .style(rail_button(p, false, Some(p.bg_hover))),
+                                ]
+                                .spacing(12)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([12, 4])
+                            .width(Length::Fill),
+                        );
+                    }
+                }
+
+                scrollable(col)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(discord_scrollable(p))
+                    .into()
+            }
+        };
+
+        // Right "Active Now" column (360px)
+        let mut active_col = Column::new().spacing(12).padding(16).width(Length::Fill);
+        active_col = active_col.push(
+            text("Active Now")
+                .size(20)
+                .font(BOLD)
+                .color(p.text_primary),
+        );
+
+        let active_voice: Vec<_> = self.voice_participants.values().collect();
+        let active_online: Vec<_> = self
+            .contacts
+            .iter()
+            .filter(|m| {
+                self.presence_of(m.user_id) != PresenceStatus::Offline
+                    && !self.voice_participants.contains_key(&m.user_id)
+            })
+            .collect();
+
+        if active_voice.is_empty() && active_online.is_empty() {
+            active_col = active_col.push(
+                container(
+                    column![
+                        text("It's quiet for now...")
+                            .size(15)
+                            .font(SEMIBOLD)
+                            .color(p.text_primary),
+                        text("When a friend starts an activity—like joining voice or sharing their screen—we'll show it here!")
+                            .size(13)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(6)
+                    .align_x(Alignment::Center),
+                )
+                .padding([24, 16])
+                .width(Length::Fill),
+            );
+        } else {
+            for vp in active_voice {
+                let uid = vp.user_id;
+                let blob = self
+                    .profiles
+                    .get(&uid)
+                    .and_then(|pr| pr.avatar_blob.as_ref());
+                let activity = if vp.sharing_screen {
+                    format!(
+                        "Live: {}",
+                        vp.stream_title.as_deref().unwrap_or("Screen Share")
+                    )
+                } else {
+                    "In a Voice Channel".into()
+                };
+                active_col = active_col.push(
+                    container(
+                        row![
+                            self.view_avatar_status(uid, blob, 36.0, p.bg_sidebar, p),
+                            column![
+                                text(self.display_name_for(uid))
+                                    .size(15)
+                                    .font(SEMIBOLD)
+                                    .color(p.text_primary),
+                                text(activity).size(12).color(p.status_online),
+                            ]
+                            .spacing(2),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(panel_style(p.bg_sidebar, Some(p.border), 8.0)),
+                );
+            }
+            for m in active_online {
+                let uid = m.user_id;
+                let blob = self
+                    .profiles
+                    .get(&uid)
+                    .and_then(|pr| pr.avatar_blob.as_ref());
+                active_col = active_col.push(
+                    button(
+                        row![
+                            self.view_avatar_status(uid, blob, 36.0, p.bg_sidebar, p),
+                            column![
+                                text(self.display_name_for(uid))
+                                    .size(15)
+                                    .font(SEMIBOLD)
+                                    .color(p.text_primary),
+                                text(self.presence_of(uid).label())
+                                    .size(12)
+                                    .color(p.text_muted),
+                            ]
+                            .spacing(2),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(12)
+                    .width(Length::Fill)
+                    .on_press(Message::StartDmWith(uid))
+                    .style(surface_button(p, false)),
+                );
             }
         }
+
+        let active_now = row![
+            container(text(""))
+                .width(Length::Fixed(1.0))
+                .height(Length::Fill)
+                .style(divider_style(Color::from_rgb8(0x3F, 0x41, 0x47))),
+            container(
+                scrollable(active_col)
+                    .height(Length::Fill)
+                    .style(discord_scrollable(p)),
+            )
+            .width(360)
+            .height(Length::Fill)
+            .style(panel_style(p.bg_chat, None, 0.0)),
+        ];
 
         container(
             column![
@@ -1943,650 +1947,185 @@ impl ChudCordApp {
                     .width(Length::Fill)
                     .height(Length::Fixed(1.0))
                     .style(divider_style(p.border)),
-                scrollable(col).height(Length::Fill),
+                row![main_pane, active_now]
+                    .width(Length::Fill)
+                    .height(Length::Fill),
             ]
+            .width(Length::Fill)
             .height(Length::Fill),
         )
-        .width(self.active_theme.layout.member_list_width.clamp(200.0, 290.0))
+        .width(Length::Fill)
         .height(Length::Fill)
-        .style(panel_style(p.bg_sidebar, None, 0.0))
+        .style(panel_style(p.bg_chat, None, 0.0))
         .into()
     }
 
     // -----------------------------------------------------------------------
-    // POLISHED OVERLAYS & MODALS
+    // 240px RIGHT MEMBER LIST (OWNER / ADMIN / ONLINE / OFFLINE)
     // -----------------------------------------------------------------------
-    fn view_overlay<'a>(&'a self, ov: &'a ActiveOverlay, p: Palette) -> Element<'a, Message> {
-        let card: Element<'a, Message> = match ov {
-            ActiveOverlay::SpaceModal(tab) => self.view_space_modal(*tab, p),
-            ActiveOverlay::SharePicker(tab) => self.view_share_picker_modal(*tab, p),
-            ActiveOverlay::SpaceSettings => self.view_space_settings_modal(p),
-            ActiveOverlay::QuickSwitcher => self.view_quick_switcher_modal(p),
-            ActiveOverlay::ProfilePopout(uid) => self.view_profile_popout(*uid, p),
-            ActiveOverlay::ImageLightbox { hash, filename } => {
-                self.view_image_lightbox(hash, filename, p)
-            }
-        };
+    pub fn view_member_list(&self, width: f32, p: Palette) -> Element<'_, Message> {
+        let mut col = Column::new().spacing(2).padding([16, 8]).width(Length::Fixed(240.0));
 
-        container(card)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .style(panel_style(Color::from_rgba(0.03, 0.03, 0.05, 0.96), None, 0.0))
-            .into()
-    }
+        let mut owners = Vec::new();
+        let mut admins = Vec::new();
+        let mut online_members = Vec::new();
+        let mut offline_all = Vec::new();
 
-    fn view_space_modal(&self, tab: SpaceModalTab, p: Palette) -> Element<'_, Message> {
-        let tabs = row![
-            button(text("Create Space").size(13))
-                .on_press(Message::OpenOverlay(ActiveOverlay::SpaceModal(
-                    SpaceModalTab::CreateSpace
-                )))
-                .style(surface_button(p, tab == SpaceModalTab::CreateSpace))
-                .padding([8, 13]),
-            button(text("Join Invite").size(13))
-                .on_press(Message::OpenOverlay(ActiveOverlay::SpaceModal(
-                    SpaceModalTab::JoinInvite
-                )))
-                .style(surface_button(p, tab == SpaceModalTab::JoinInvite))
-                .padding([8, 13]),
-            button(text("1:1 Direct Message").size(13))
-                .on_press(Message::OpenOverlay(ActiveOverlay::SpaceModal(
-                    SpaceModalTab::AddFriendDm
-                )))
-                .style(surface_button(p, tab == SpaceModalTab::AddFriendDm))
-                .padding([8, 13]),
-            horizontal_space(),
-            button(Icon::Close.view(16.0, p.text_secondary))
-                .on_press(Message::CloseOverlay)
-                .style(ghost_button(p, false))
-                .padding([6, 8]),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let content: Element<'_, Message> = match tab {
-            SpaceModalTab::CreateSpace => column![
-                text("Create a Serverless Space").size(20).color(p.text_primary),
-                text("Zero hosted infrastructure — end-to-end encrypted P2P over Iroh QUIC.")
-                    .size(13)
-                    .color(p.text_secondary),
-                text_input("Space name (e.g. Late Night Crew)", &self.new_space_name)
-                    .on_input(Message::NewSpaceNameChanged)
-                    .on_submit(Message::CreateSpaceSubmit)
-                    .padding(11)
-                    .style(themed_input(p)),
-                text_input("Optional description...", &self.new_space_desc)
-                    .on_input(Message::NewSpaceDescChanged)
-                    .padding(11)
-                    .style(themed_input(p)),
-                button(text("Create Space").size(14))
-                    .on_press(Message::CreateSpaceSubmit)
-                    .style(primary_button(p))
-                    .padding([10, 20]),
-            ]
-            .spacing(12)
-            .into(),
-            SpaceModalTab::JoinInvite => column![
-                text("Join Space via Ticket").size(20).color(p.text_primary),
-                text("Paste a chudcord://invite/... link shared by a friend.")
-                    .size(13)
-                    .color(p.text_secondary),
-                text_input("chudcord://invite/...", &self.invite_input)
-                    .on_input(Message::InviteInputChanged)
-                    .on_submit(Message::JoinInviteSubmit)
-                    .padding(11)
-                    .style(themed_input(p)),
-                button(text("Join Space & Sync History").size(14))
-                    .on_press(Message::JoinInviteSubmit)
-                    .style(primary_button(p))
-                    .padding([10, 20]),
-            ]
-            .spacing(12)
-            .into(),
-            SpaceModalTab::AddFriendDm => column![
-                text("Encrypted 1:1 Direct Message").size(20).color(p.text_primary),
-                text("Exchange chudcord://user/... codes for direct X25519 encrypted chat.")
-                    .size(13)
-                    .color(p.text_secondary),
-                button(
-                    row![
-                        Icon::Copy.view(14.0, p.text_primary),
-                        text("Copy My Friend Code").size(13),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::CopyMyFriendCode)
-                .style(surface_button(p, false))
-                .padding([8, 14]),
-                text_input("Paste friend's chudcord://user/...", &self.friend_ticket_input)
-                    .on_input(Message::FriendTicketInputChanged)
-                    .on_submit(Message::AddFriendDmSubmit)
-                    .padding(11)
-                    .style(themed_input(p)),
-                button(text("Open Encrypted DM").size(14))
-                    .on_press(Message::AddFriendDmSubmit)
-                    .style(primary_button(p))
-                    .padding([10, 20]),
-            ]
-            .spacing(12)
-            .into(),
-        };
-
-        container(column![tabs, content].spacing(18))
-            .padding(26)
-            .width(600)
-            .style(elevated_card_style(p.bg_surface, p.border, p.radius + 4.0))
-            .into()
-    }
-
-    fn view_share_picker_modal(&self, tab: SharePickerTab, p: Palette) -> Element<'_, Message> {
-        let filtered: Vec<&CapturedThumbnail> = self
-            .share_sources
-            .iter()
-            .filter(|s| match tab {
-                SharePickerTab::Screens => s.info.is_monitor,
-                SharePickerTab::Windows => !s.info.is_monitor,
-            })
-            .collect();
-
-        let mut grid = Column::new().spacing(10);
-        if filtered.is_empty() {
-            grid = grid.push(
-                text("Capturing live previews of your screens & windows...")
-                    .size(13)
-                    .color(p.text_muted),
-            );
-        } else {
-            for pair in filtered.chunks(2) {
-                let mut r = Row::new().spacing(12);
-                for src in pair {
-                    let selected = self.selected_share_source.as_deref() == Some(&src.info.id);
-                    let thumb: Element<'_, Message> =
-                        if let Some(handle) = self.share_thumbnails.get(&src.info.id) {
-                            image(handle.clone())
-                                .width(Length::Fixed(290.0))
-                                .height(Length::Fixed(162.0))
-                                .content_fit(ContentFit::Cover)
-                                .into()
-                        } else {
-                            container(text("Preview")).height(162).into()
-                        };
-                    let card = button(
-                        column![
-                            container(thumb).clip(true),
-                            text(&src.info.title).size(12).color(p.text_primary),
-                            text(&src.info.app_name).size(10).color(p.text_muted),
-                        ]
-                        .spacing(6),
-                    )
-                    .width(Length::Fixed(310.0))
-                    .padding(10)
-                    .on_press(Message::SelectShareSource(src.info.id.clone()))
-                    .style(surface_button(p, selected));
-                    r = r.push(card);
-                }
-                grid = grid.push(r);
-            }
-        }
-
-        let v = &self.config.video;
-        container(
-            column![
-                row![
-                    Icon::Monitor.view(20.0, p.accent),
-                    text("Go Live — Screen & Window Share").size(19).color(p.text_primary),
-                    horizontal_space(),
-                    button(Icon::Close.view(16.0, p.text_secondary))
-                        .on_press(Message::CloseOverlay)
-                        .style(ghost_button(p, false))
-                        .padding([6, 8]),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    button(text("Screens").size(13))
-                        .on_press(Message::OpenOverlay(ActiveOverlay::SharePicker(
-                            SharePickerTab::Screens
-                        )))
-                        .style(surface_button(p, tab == SharePickerTab::Screens))
-                        .padding([7, 16]),
-                    button(text("Application Windows").size(13))
-                        .on_press(Message::OpenOverlay(ActiveOverlay::SharePicker(
-                            SharePickerTab::Windows
-                        )))
-                        .style(surface_button(p, tab == SharePickerTab::Windows))
-                        .padding([7, 16]),
-                ]
-                .spacing(8),
-                scrollable(grid).height(Length::Fixed(320.0)),
-                row![
-                    button(text("720p").size(12))
-                        .on_press(Message::SelectVideoHeight(720))
-                        .style(surface_button(p, v.preferred_height == 720))
-                        .padding([6, 12]),
-                    button(text("1080p").size(12))
-                        .on_press(Message::SelectVideoHeight(1080))
-                        .style(surface_button(p, v.preferred_height == 1080))
-                        .padding([6, 12]),
-                    button(text("30 FPS").size(12))
-                        .on_press(Message::SelectVideoFps(30))
-                        .style(surface_button(p, v.preferred_fps == 30))
-                        .padding([6, 12]),
-                    button(text("60 FPS").size(12))
-                        .on_press(Message::SelectVideoFps(60))
-                        .style(surface_button(p, v.preferred_fps == 60))
-                        .padding([6, 12]),
-                    horizontal_space(),
-                    toggler(v.capture_system_audio)
-                        .label("Share System Audio")
-                        .on_toggle(Message::ToggleCaptureSystemAudio),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                row![
-                    text("H.264 P2P • Auto 2-hop peer relay for 4+ viewers")
-                        .size(11)
-                        .color(p.text_muted),
-                    horizontal_space(),
-                    button(text("Cancel").size(13))
-                        .on_press(Message::CloseOverlay)
-                        .style(ghost_button(p, false))
-                        .padding([9, 16]),
-                    button(
-                        row![
-                            Icon::Play.view(14.0, Color::WHITE),
-                            text("Go Live").size(14),
-                        ]
-                        .spacing(7)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press(Message::StartScreenShare)
-                    .style(primary_button(p))
-                    .padding([9, 20]),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(14),
-        )
-        .padding(24)
-        .width(700)
-        .style(elevated_card_style(p.bg_surface, p.border, p.radius + 4.0))
-        .into()
-    }
-
-    fn view_space_settings_modal(&self, p: Palette) -> Element<'_, Message> {
-        let my_role = self.my_role_in_active_space();
-        let me = self.identity.user_id();
-
-        let mut ch_list = Column::new().spacing(6);
-        for ch in &self.channels {
-            ch_list = ch_list.push(
-                row![
-                    if ch.kind == ChannelKind::Voice {
-                        Icon::Volume.view(14.0, p.text_muted)
-                    } else {
-                        Icon::Hash.view(14.0, p.text_muted)
-                    },
-                    text(&ch.name).size(13).color(p.text_primary),
-                    horizontal_space(),
-                    button(Icon::Trash.view(13.0, p.danger))
-                        .on_press(Message::DeleteChannel(ch.id.clone()))
-                        .style(ghost_button(p, false))
-                        .padding([4, 6]),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
-        }
-
-        let mut mem_list = Column::new().spacing(6);
         for m in &self.members {
-            let mut r = row![
-                text(self.display_name_for(m.user_id))
-                    .size(13)
-                    .color(p.text_primary),
-                container(text(m.role.label()).size(10).color(p.text_secondary))
-                    .padding([2, 7])
-                    .style(panel_style(p.bg_chat, Some(p.border), 999.0)),
-                horizontal_space(),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            if m.user_id != me && my_role == Role::Owner && m.role != Role::Owner {
-                let next_role = if m.role == Role::Admin {
-                    Role::Member
-                } else {
-                    Role::Admin
-                };
-                r = r.push(
-                    button(
-                        text(if next_role == Role::Admin {
-                            "Make Admin"
-                        } else {
-                            "Demote"
-                        })
-                        .size(11),
-                    )
-                    .on_press(Message::SetMemberRole(m.user_id, next_role))
-                    .style(surface_button(p, false))
-                    .padding([4, 8]),
-                );
-            }
-            if m.user_id != me && my_role.can_kick(m.role) {
-                r = r.push(
-                    button(text("Kick + Rotate Key").size(11))
-                        .on_press(Message::KickMember(m.user_id))
-                        .style(danger_button(p))
-                        .padding([4, 8]),
-                );
-            }
-            mem_list = mem_list.push(r);
-        }
-
-        container(
-            column![
-                row![
-                    Icon::Sliders.view(18.0, p.accent),
-                    text("Space Settings & Moderation").size(19).color(p.text_primary),
-                    horizontal_space(),
-                    button(Icon::Close.view(16.0, p.text_secondary))
-                        .on_press(Message::CloseOverlay)
-                        .style(ghost_button(p, false))
-                        .padding([6, 8]),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text_input("Space Name", &self.space_edit_name)
-                    .on_input(Message::SpaceEditNameChanged)
-                    .padding(9)
-                    .style(themed_input(p)),
-                text_input("Description", &self.space_edit_desc)
-                    .on_input(Message::SpaceEditDescChanged)
-                    .padding(9)
-                    .style(themed_input(p)),
-                row![
-                    button(text("Upload Space Icon").size(12))
-                        .on_press(Message::PickSpaceIcon)
-                        .style(surface_button(p, false))
-                        .padding([7, 12]),
-                    horizontal_space(),
-                    button(text("Save Space Info").size(13))
-                        .on_press(Message::SaveSpaceSettings)
-                        .style(primary_button(p))
-                        .padding([8, 16]),
-                ],
-                text("CHANNELS").size(11).color(p.text_muted),
-                scrollable(ch_list).height(Length::Fixed(110.0)),
-                text("MEMBERS & KEY ROTATION").size(11).color(p.text_muted),
-                scrollable(mem_list).height(Length::Fixed(140.0)),
-            ]
-            .spacing(12),
-        )
-        .padding(24)
-        .width(620)
-        .style(elevated_card_style(p.bg_surface, p.border, p.radius + 4.0))
-        .into()
-    }
-
-    fn view_quick_switcher_modal(&self, p: Palette) -> Element<'_, Message> {
-        let q = self.quick_switcher_query.trim().to_lowercase();
-        let mut results = Column::new().spacing(4);
-
-        for sp in &self.spaces {
-            if q.is_empty() || sp.name.to_lowercase().contains(&q) {
-                results = results.push(
-                    button(
-                        row![
-                            if sp.is_dm {
-                                Icon::MessageSquare.view(14.0, p.accent)
-                            } else {
-                                Icon::Users.view(14.0, p.accent)
-                            },
-                            text(&sp.name).size(13).color(p.text_primary),
-                            horizontal_space(),
-                            text(if sp.is_dm { "DM" } else { "Space" })
-                                .size(11)
-                                .color(p.text_muted),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .width(Length::Fill)
-                    .padding([8, 12])
-                    .on_press(Message::SelectSpace(sp.id.clone()))
-                    .style(ghost_button(p, false)),
-                );
-            }
-        }
-
-        for ch in &self.channels {
-            if q.is_empty() || ch.name.to_lowercase().contains(&q) {
-                results = results.push(
-                    button(
-                        row![
-                            if ch.kind == ChannelKind::Voice {
-                                Icon::Volume.view(14.0, p.status_online)
-                            } else {
-                                Icon::Hash.view(14.0, p.text_secondary)
-                            },
-                            text(&ch.name).size(13).color(p.text_primary),
-                            horizontal_space(),
-                            text(if ch.kind == ChannelKind::Voice {
-                                "Voice Channel"
-                            } else {
-                                "Text Channel"
-                            })
-                            .size(11)
-                            .color(p.text_muted),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .width(Length::Fill)
-                    .padding([8, 12])
-                    .on_press(if ch.kind == ChannelKind::Voice {
-                        Message::JoinVoiceChannel(ch.id.clone())
-                    } else {
-                        Message::SelectChannel(ch.id.clone())
-                    })
-                    .style(ghost_button(p, false)),
-                );
-            }
-        }
-
-        container(
-            column![
-                row![
-                    Icon::Search.view(16.0, p.accent),
-                    text("Quick Switcher (Ctrl+K)").size(15).color(p.text_primary),
-                    horizontal_space(),
-                    button(Icon::Close.view(15.0, p.text_muted))
-                        .on_press(Message::CloseOverlay)
-                        .style(ghost_button(p, false))
-                        .padding([4, 6]),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text_input("Jump to Space, DM, or Channel...", &self.quick_switcher_query)
-                    .on_input(Message::QuickSwitcherQueryChanged)
-                    .padding(10)
-                    .style(themed_input(p)),
-                scrollable(results).height(Length::Fixed(280.0)),
-            ]
-            .spacing(12),
-        )
-        .padding(20)
-        .width(520)
-        .style(elevated_card_style(p.bg_surface, p.border, p.radius + 4.0))
-        .into()
-    }
-
-    fn view_profile_popout(&self, user_id: UserId, p: Palette) -> Element<'_, Message> {
-        let pr = self
-            .profiles
-            .get(&user_id)
-            .cloned()
-            .unwrap_or_else(|| chudcord_core::model::UserProfile::default_for(user_id));
-        let avatar_ref = self
-            .profiles
-            .get(&user_id)
-            .and_then(|existing| existing.avatar_blob.as_ref());
-        let accent = hex_color(&pr.accent_primary, p.accent);
-        let banner_bg = hex_color(&pr.banner_color, accent);
-        let role = self
-            .members
-            .iter()
-            .find(|m| m.user_id == user_id)
-            .map(|m| m.role)
-            .unwrap_or(Role::Member);
-
-        let banner_elem: Element<'_, Message> = if let Some(ref b_hash) = pr.banner_blob {
-            if let Some(handle) = self.image_cache.get(b_hash) {
-                image(handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fixed(110.0))
-                    .content_fit(ContentFit::Cover)
-                    .into()
+            let pres = self.presence_of(m.user_id);
+            if pres == PresenceStatus::Offline {
+                offline_all.push(m);
             } else {
-                container(text(""))
-                    .width(Length::Fill)
-                    .height(Length::Fixed(95.0))
-                    .style(panel_style(banner_bg, None, 0.0))
-                    .into()
+                match m.role {
+                    Role::Owner => owners.push(m),
+                    Role::Admin => admins.push(m),
+                    Role::Member => online_members.push(m),
+                }
             }
-        } else {
-            container(text(""))
-                .width(Length::Fill)
-                .height(Length::Fixed(95.0))
-                .style(panel_style(banner_bg, None, 0.0))
-                .into()
-        };
+        }
 
-        let mut body = column![
-            row![
-                self.view_avatar(user_id, avatar_ref, 64.0, false, p),
-                column![
-                    row![
-                        text(self.display_name_for(user_id))
-                            .size(19)
-                            .color(p.text_primary),
-                        if !pr.pronouns.is_empty() {
-                            text(format!("({})", pr.pronouns))
-                                .size(12)
-                                .color(p.text_muted)
-                        } else {
-                            text("").size(12)
-                        },
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    text(format!("@{}", pr.handle)).size(12).color(accent),
-                    row![
-                        container(text(""))
-                            .width(Length::Fixed(8.0))
-                            .height(Length::Fixed(8.0))
-                            .style(pill_badge_style(presence_color(pr.presence, p))),
-                        text(pr.presence.label()).size(11).color(p.text_secondary),
-                        container(text(role.label()).size(10).color(p.text_primary))
-                            .padding([2, 7])
-                            .style(panel_style(p.bg_chat, Some(accent), 999.0)),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(3),
-                horizontal_space(),
-                button(Icon::Close.view(15.0, p.text_secondary))
-                    .on_press(Message::CloseOverlay)
-                    .style(ghost_button(p, false))
-                    .padding([5, 7]),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(12)
-        .padding(18);
+        let groups: [(&str, Vec<&chudcord_core::model::Member>, bool); 4] = [
+            ("OWNER", owners, false),
+            ("ADMIN", admins, false),
+            ("ONLINE", online_members, false),
+            ("OFFLINE", offline_all, true),
+        ];
 
-        if !pr.custom_status_text.is_empty() {
-            body = body.push(
+        for (label, members, is_offline) in groups {
+            if members.is_empty() {
+                continue;
+            }
+            col = col.push(
                 container(
-                    text(format!(
-                        "{} {}",
-                        pr.custom_status_emoji, pr.custom_status_text
-                    ))
-                    .size(13)
-                    .color(p.text_primary),
+                    text(format!("{label} — {}", members.len()))
+                        .size(12)
+                        .font(SEMIBOLD)
+                        .color(p.text_muted),
                 )
-                .padding([8, 12])
-                .width(Length::Fill)
-                .style(panel_style(p.bg_chat, Some(p.border), p.radius)),
+                .padding(Padding {
+                    top: 12.0,
+                    right: 8.0,
+                    bottom: 4.0,
+                    left: 8.0,
+                }),
             );
-        }
 
-        if !pr.bio.is_empty() {
-            body = body.push(
-                column![
-                    text("ABOUT ME").size(10).color(p.text_muted),
-                    text(pr.bio).size(13).color(p.text_secondary),
+            for m in members {
+                let uid = m.user_id;
+                let pr = self.profiles.get(&uid);
+                let blob = pr.and_then(|x| x.avatar_blob.as_ref());
+                let custom_status = pr
+                    .filter(|x| !x.custom_status_text.trim().is_empty())
+                    .map(|x| {
+                        truncate_label(
+                            &format!("{} {}", x.custom_status_emoji, x.custom_status_text).trim(),
+                            18,
+                        )
+                    })
+                    .unwrap_or_default();
+                let is_sharing = (uid == self.identity.user_id() && self.is_sharing_screen)
+                    || self
+                        .voice_participants
+                        .get(&uid)
+                        .map_or(false, |vp| vp.sharing_screen);
+
+                let name_color = if is_offline {
+                    p.text_muted
+                } else if m.role == Role::Owner {
+                    p.status_idle
+                } else {
+                    p.text_primary
+                };
+
+                let mut name_row = row![
+                    text(truncate_label(&self.display_name_for(uid), 15))
+                        .size(15)
+                        .color(name_color)
+                        .wrapping(text::Wrapping::None),
                 ]
-                .spacing(4),
-            );
-        }
+                .spacing(5)
+                .align_y(Alignment::Center);
 
-        if user_id == self.identity.user_id() {
-            body = body.push(
-                button(text("Edit My Profile").size(13))
-                    .on_press(Message::OpenSettings(SettingsTab::Profile))
-                    .style(primary_button(p))
-                    .padding([8, 16]),
-            );
-        }
+                if m.role == Role::Owner {
+                    name_row = name_row.push(Icon::Crown.view(13.0, p.status_idle));
+                }
 
-        container(column![banner_elem, body])
-            .width(430)
-            .clip(true)
-            .style(elevated_card_style(p.bg_surface, accent, p.radius + 4.0))
-            .into()
-    }
+                let mut info_col = Column::new().spacing(0).push(name_row);
+                if !custom_status.is_empty() && !is_offline {
+                    info_col = info_col.push(
+                        text(custom_status)
+                            .size(12)
+                            .color(p.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    );
+                }
 
-    fn view_image_lightbox<'a>(
-        &'a self,
-        hash: &'a BlobHash,
-        filename: &'a str,
-        p: Palette,
-    ) -> Element<'a, Message> {
-        let img_elem: Element<'a, Message> = if let Some(handle) = self.image_cache.get(hash) {
-            image(handle.clone())
-                .width(Length::Fixed(860.0))
-                .height(Length::Fixed(560.0))
-                .content_fit(ContentFit::Contain)
-                .into()
-        } else {
-            text("Loading image...").size(14).color(p.text_muted).into()
-        };
-
-        container(
-            column![
-                row![
-                    text(filename).size(14).color(p.text_primary),
+                let mut row_content = row![
+                    self.view_avatar_status(uid, blob, 32.0, p.bg_sidebar, p),
+                    info_col,
                     horizontal_space(),
-                    button(Icon::Close.view(16.0, Color::WHITE))
-                        .on_press(Message::CloseOverlay)
-                        .style(ghost_button(p, false))
-                        .padding([5, 8]),
                 ]
-                .align_y(Alignment::Center),
-                img_elem,
-            ]
-            .spacing(12),
+                .spacing(10)
+                .align_y(Alignment::Center);
+
+                if is_sharing {
+                    row_content = row_content.push(
+                        container(text("LIVE").size(9).font(BOLD).color(Color::WHITE))
+                            .padding([1, 5])
+                            .style(pill_badge_style(p.danger)),
+                    );
+                }
+
+                col = col.push(
+                    button(row_content)
+                        .width(Length::Fill)
+                        .padding([5, 8])
+                        .on_press(Message::OpenOverlay(ActiveOverlay::ProfilePopout {
+                            user_id: uid,
+                            anchor: ProfilePopoutAnchor::MemberList,
+                        }))
+                        .style(channel_row_button(p, false)),
+                );
+            }
+        }
+
+        let member_list_inner = container(
+            scrollable(col)
+                .height(Length::Fill)
+                .style(discord_scrollable(p)),
         )
-        .padding(18)
-        .style(elevated_card_style(p.bg_surface, p.border, p.radius + 4.0))
+        .width(Length::Fixed(width.max(0.0)))
+        .height(Length::Fill)
+        .clip(true)
+        .style(panel_style(p.bg_sidebar, None, 0.0));
+
+        row![
+            container(text(""))
+                .width(Length::Fixed(1.0))
+                .height(Length::Fill)
+                .style(divider_style(alpha_color(p.border, 0.9))),
+            member_list_inner,
+        ]
+        .height(Length::Fill)
         .into()
     }
+}
+
+fn rail_item_row<'a>(pill_h: f32, content: Element<'a, Message>) -> Element<'a, Message> {
+    let pill = container(text(""))
+        .width(Length::Fixed(4.0))
+        .height(Length::Fixed(pill_h))
+        .style(pill_badge_style(Color::WHITE));
+
+    row![
+        container(pill)
+            .width(Length::Fixed(12.0))
+            .height(Length::Fixed(48.0))
+            .align_left(Length::Fixed(12.0))
+            .center_y(Length::Fixed(48.0)),
+        content,
+        container(text("")).width(Length::Fixed(12.0)),
+    ]
+    .align_y(Alignment::Center)
+    .into()
 }

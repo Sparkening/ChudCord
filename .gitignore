@@ -7,3 +7,6 @@
 .DS_Store
 Thumbs.db
 chudcord-data/
+frontend/node_modules/
+frontend/dist/
+.tmp.driveupload/

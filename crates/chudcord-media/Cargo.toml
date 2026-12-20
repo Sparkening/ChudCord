@@ -7,12 +7,15 @@ license.workspace = true
 [dependencies]
 chudcord-core.workspace = true
 cpal.workspace = true
+fast_image_resize.workspace = true
 image.workspace = true
+jpeg-encoder.workspace = true
 nnnoiseless.workspace = true
+rayon.workspace = true
 rodio.workspace = true
 rusty-opus.workspace = true
-rusty_h264.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 xcap.workspace = true
+zune-jpeg.workspace = true

@@ -90,12 +90,100 @@ impl ChudTheme {
 
     pub fn built_in_presets() -> Vec<Self> {
         vec![
+            Self::discord_dark(),
+            Self::discord_classic(),
             Self::chud_dark(),
             Self::oled_pitch(),
             Self::catppuccin_mocha(),
             Self::nord_frost(),
             Self::chud_light(),
         ]
+    }
+
+    /// Current Discord Desktop Visual Refresh (2025/2026 Ash/Dark palette).
+    pub fn discord_dark() -> Self {
+        Self {
+            name: "Discord Dark".into(),
+            author: "ChudCord".into(),
+            is_dark: true,
+            colors: ThemeColors {
+                bg_rail: "#121214".into(),
+                bg_sidebar: "#161619".into(),
+                bg_chat: "#1A1A1E".into(),
+                bg_surface: "#202024".into(),
+                bg_input: "#222327".into(),
+                bg_hover: "#26272D".into(),
+                accent: "#5865F2".into(),
+                accent_hover: "#4752C4".into(),
+                text_primary: "#F2F3F5".into(),
+                text_secondary: "#DBDEE1".into(),
+                text_muted: "#949BA4".into(),
+                border: "#26262B".into(),
+                status_online: "#23A55A".into(),
+                status_idle: "#F0B232".into(),
+                status_dnd: "#F23F43".into(),
+                status_offline: "#80848E".into(),
+                danger: "#DA373C".into(),
+                success: "#23A55A".into(),
+            },
+            typography: ThemeTypography {
+                font_family: "Segoe UI".into(),
+                base_size: 15.0,
+                code_size: 13.5,
+                heading_size: 20.0,
+            },
+            layout: ThemeLayout {
+                border_radius: 10.0,
+                message_spacing: 4.0,
+                sidebar_width: 240.0,
+                member_list_width: 240.0,
+                density: MessageDensity::Cozy,
+            },
+            sounds: ThemeSounds::default(),
+        }
+    }
+
+    /// Classic pre-refresh Discord Dark palette (#1E1F22 rail / #2B2D31 sidebar / #313338 chat).
+    pub fn discord_classic() -> Self {
+        Self {
+            name: "Discord Classic".into(),
+            author: "ChudCord".into(),
+            is_dark: true,
+            colors: ThemeColors {
+                bg_rail: "#1E1F22".into(),
+                bg_sidebar: "#2B2D31".into(),
+                bg_chat: "#313338".into(),
+                bg_surface: "#232428".into(),
+                bg_input: "#383A40".into(),
+                bg_hover: "#35373C".into(),
+                accent: "#5865F2".into(),
+                accent_hover: "#4752C4".into(),
+                text_primary: "#F2F3F5".into(),
+                text_secondary: "#DBDEE1".into(),
+                text_muted: "#949BA4".into(),
+                border: "#1F2023".into(),
+                status_online: "#23A55A".into(),
+                status_idle: "#F0B232".into(),
+                status_dnd: "#F23F43".into(),
+                status_offline: "#80848E".into(),
+                danger: "#DA373C".into(),
+                success: "#23A55A".into(),
+            },
+            typography: ThemeTypography {
+                font_family: "Segoe UI".into(),
+                base_size: 15.0,
+                code_size: 13.5,
+                heading_size: 20.0,
+            },
+            layout: ThemeLayout {
+                border_radius: 8.0,
+                message_spacing: 4.0,
+                sidebar_width: 240.0,
+                member_list_width: 240.0,
+                density: MessageDensity::Cozy,
+            },
+            sounds: ThemeSounds::default(),
+        }
     }
 
     pub fn chud_dark() -> Self {

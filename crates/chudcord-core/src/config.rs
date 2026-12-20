@@ -39,6 +39,18 @@ impl Default for StorageConfig {
     }
 }
 
+fn default_opus_bitrate() -> u32 {
+    384
+}
+
+fn default_video_bg() -> String {
+    "none".into()
+}
+
+fn default_clip_buffer_secs() -> u32 {
+    60
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioConfig {
     pub input_device: Option<String>,
@@ -48,6 +60,10 @@ pub struct AudioConfig {
     pub vad_threshold_db: f32,
     pub push_to_talk: bool,
     pub rnnoise_enabled: bool,
+    #[serde(default = "default_opus_bitrate")]
+    pub opus_bitrate_kbps: u32,
+    #[serde(default)]
+    pub entrance_sound: Option<String>,
 }
 
 impl Default for AudioConfig {
@@ -60,6 +76,8 @@ impl Default for AudioConfig {
             vad_threshold_db: -42.0,
             push_to_talk: false,
             rnnoise_enabled: true,
+            opus_bitrate_kbps: 384,
+            entrance_sound: None,
         }
     }
 }
@@ -70,6 +88,12 @@ pub struct VideoConfig {
     pub preferred_fps: u32,
     pub hardware_encoding: bool,
     pub capture_system_audio: bool,
+    #[serde(default = "default_video_bg")]
+    pub video_background: String,
+    #[serde(default = "default_true")]
+    pub clips_enabled: bool,
+    #[serde(default = "default_clip_buffer_secs")]
+    pub clip_buffer_secs: u32,
 }
 
 impl Default for VideoConfig {
@@ -79,6 +103,9 @@ impl Default for VideoConfig {
             preferred_fps: 60,
             hardware_encoding: true,
             capture_system_audio: true,
+            video_background: "none".into(),
+            clips_enabled: true,
+            clip_buffer_secs: 60,
         }
     }
 }
@@ -111,6 +138,8 @@ pub struct GeneralConfig {
     pub desktop_notifications: bool,
     pub custom_sounds_enabled: bool,
     pub show_member_list: bool,
+    #[serde(default)]
+    pub reduced_motion: bool,
 }
 
 impl Default for GeneralConfig {
@@ -121,6 +150,56 @@ impl Default for GeneralConfig {
             desktop_notifications: true,
             custom_sounds_enabled: true,
             show_member_list: true,
+            reduced_motion: false,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisteredGame {
+    pub name: String,
+    pub process_name: String,
+    pub enabled: bool,
+    pub last_played_ms: i64,
+    #[serde(default)]
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileConnection {
+    pub service: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileWidgetsConfig {
+    #[serde(default)]
+    pub favourite_game: Option<String>,
+    #[serde(default)]
+    pub favourite_tags: Vec<String>,
+    #[serde(default)]
+    pub liked_games: Vec<String>,
+    #[serde(default)]
+    pub wishlist_games: Vec<String>,
+    #[serde(default)]
+    pub connections: Vec<ProfileConnection>,
+    #[serde(default = "default_true")]
+    pub show_activity_status: bool,
+}
+
+impl Default for ProfileWidgetsConfig {
+    fn default() -> Self {
+        Self {
+            favourite_game: None,
+            favourite_tags: vec!["Open to play".into(), "Love it".into()],
+            liked_games: Vec::new(),
+            wishlist_games: Vec::new(),
+            connections: Vec::new(),
+            show_activity_status: true,
         }
     }
 }
@@ -140,18 +219,24 @@ pub struct AppConfig {
     pub keybinds: KeybindConfig,
     #[serde(default)]
     pub general: GeneralConfig,
+    #[serde(default)]
+    pub registered_games: Vec<RegisteredGame>,
+    #[serde(default)]
+    pub profile_widgets: ProfileWidgetsConfig,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            active_theme: "Obsidian Dark".into(),
+            active_theme: "Discord Dark".into(),
             network: NetworkConfig::default(),
             storage: StorageConfig::default(),
             audio: AudioConfig::default(),
             video: VideoConfig::default(),
             keybinds: KeybindConfig::default(),
             general: GeneralConfig::default(),
+            registered_games: Vec::new(),
+            profile_widgets: ProfileWidgetsConfig::default(),
         }
     }
 }

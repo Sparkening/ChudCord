@@ -5,6 +5,9 @@ mod desktop;
 mod icons;
 mod palette;
 mod views;
+mod views_chat;
+mod views_overlays;
+mod views_profile_editor;
 mod views_settings;
 
 use app::ChudCordApp;

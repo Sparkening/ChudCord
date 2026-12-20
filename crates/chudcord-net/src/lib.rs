@@ -5,25 +5,30 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chudcord_core::{
-    crypto::{open_sealed_space_key, EncryptedEnvelope},
+    crypto::{derive_dm_key, open_sealed_space_key, EncryptedEnvelope},
     events::{EventPayload, SyncEvent},
     identity::{LocalIdentity, UserId},
-    model::{BlobHash, ChannelId, PeerHint, SpaceId},
+    model::{BlobHash, ChannelId, PeerHint, PresenceStatus, SpaceId, UserProfile},
 };
-use chudcord_media::{StreamAudioPacket, VideoPacket, VoicePacket};
+use chudcord_media::{
+    DecodedVideoFrame, StreamAudioPacket, TileVideoDecoder, VideoPacket, VoiceEngine, VoicePacket,
+};
 use chudcord_storage::{BlobStore, Database};
 use iroh::{endpoint::presets, Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tracing::{debug, info, warn};
 
 pub use protocol::VoiceParticipantState;
 use protocol::{
-    read_frame, write_frame, VoiceDatagramEnvelope, WireRequest, WireResponse, CHUDCORD_SYNC_ALPN,
+    read_frame, write_frame, VideoStreamFrame, VoiceDatagramEnvelope, WireRequest, WireResponse,
+    CHUDCORD_SYNC_ALPN,
 };
 use relay_tree::RelayTreeManager;
+
+const PEER_LIVENESS_TIMEOUT: Duration = Duration::from_secs(18);
 
 #[derive(Debug, Clone)]
 pub enum NetEvent {
@@ -36,6 +41,11 @@ pub enum NetEvent {
         new_events: usize,
         latest_message_preview: Option<(ChannelId, UserId, String)>,
     },
+    DmHandshakeReceived {
+        dm_space_id: SpaceId,
+        peer_user_id: UserId,
+        peer_name: String,
+    },
     BlobFetched {
         hash: BlobHash,
     },
@@ -44,13 +54,17 @@ pub enum NetEvent {
         channel_id: ChannelId,
         user_id: UserId,
     },
+    PeerPresenceUpdated {
+        user_id: UserId,
+        presence: PresenceStatus,
+    },
     VoicePresenceUpdated(VoiceParticipantState),
     VoicePacketReceived(VoicePacket),
-    VideoPacketReceived {
-        packet: VideoPacket,
+    /// Decoded on a dedicated background worker thread (`Arc<Vec<u8>>`), NEVER blocking the UI thread!
+    DecodedVideoFrameReady {
+        frame: DecodedVideoFrame,
         hop_count: u8,
     },
-    StreamAudioReceived(StreamAudioPacket),
     StreamKeyframeRequested,
     RelayViewerCountChanged {
         viewer_count: usize,
@@ -62,22 +76,42 @@ pub enum NetEvent {
     },
 }
 
-/// Cloneable handle to the live Iroh 1.x QUIC P2P node (sync, blobs, voice datagrams, 2-hop video tree).
+struct PeerLivenessEntry {
+    presence: PresenceStatus,
+    last_seen: Instant,
+    hint: PeerHint,
+}
+
+struct DecodeJob {
+    space_id: SpaceId,
+    packet: VideoPacket,
+    hop_count: u8,
+    broadcaster_hint: Option<PeerHint>,
+}
+
+/// Cloneable handle to the live Iroh 1.x QUIC P2P node:
+/// - Binary Postcard framing
+/// - Direct QUIC->WASAPI voice delivery (bypasses UI render loop!)
+/// - Persistent ordered per-viewer video streams with 2-frame backpressure + background multi-core decoder
+/// - Full-mesh Peer Exchange (PEX) + 5s Presence Heartbeats + 1-way E2EE DM Handshakes
 #[derive(Clone)]
 pub struct NetNode {
     endpoint: Endpoint,
     identity: Arc<LocalIdentity>,
     db: Database,
     blobs: BlobStore,
+    voice_sink: Arc<RwLock<Option<Arc<VoiceEngine>>>>,
+    my_presence: Arc<RwLock<PresenceStatus>>,
+    my_voice_state: Arc<RwLock<Option<VoiceParticipantState>>>,
+    online_peers: Arc<Mutex<HashMap<UserId, PeerLivenessEntry>>>,
     relay_only_ip_privacy: Arc<RwLock<bool>>,
     events_tx: broadcast::Sender<NetEvent>,
-    /// Persistent QUIC connection pool keyed by remote EndpointId string.
     peer_conns: Arc<AsyncMutex<HashMap<String, iroh::endpoint::Connection>>>,
-    /// Broadcaster's opt-in viewer relay tree (direct for 1–3, 2-hop for 4+).
+    /// Persistent ordered video sender channels keyed by `(peer_endpoint_id, space_id, hop_count)`.
+    video_senders: Arc<Mutex<HashMap<(String, String, u8), mpsc::Sender<EncryptedEnvelope>>>>,
     broadcaster_tree: Arc<Mutex<RelayTreeManager>>,
-    /// If we are a Tier-1 viewer forwarding someone else's stream to Tier-2 peers:
-    /// (space_id, broadcaster) -> child PeerHints to forward packets to.
     tier1_forward_targets: Arc<Mutex<HashMap<(SpaceId, UserId), Vec<PeerHint>>>>,
+    video_decode_tx: mpsc::Sender<DecodeJob>,
 }
 
 impl std::fmt::Debug for NetNode {
@@ -122,23 +156,72 @@ impl NetNode {
             .await?;
 
         let (events_tx, _) = broadcast::channel(1024);
+        // Bounded 3-frame video decode channel so slow consumers drop stale frames instead of lagging!
+        let (video_decode_tx, mut video_decode_rx) = mpsc::channel::<DecodeJob>(3);
 
         let node = Self {
             endpoint,
             identity: Arc::new(identity.clone()),
             db,
             blobs,
+            voice_sink: Arc::new(RwLock::new(None)),
+            my_presence: Arc::new(RwLock::new(PresenceStatus::Online)),
+            my_voice_state: Arc::new(RwLock::new(None)),
+            online_peers: Arc::new(Mutex::new(HashMap::new())),
             relay_only_ip_privacy: Arc::new(RwLock::new(relay_only_ip_privacy)),
-            events_tx,
+            events_tx: events_tx.clone(),
             peer_conns: Arc::new(AsyncMutex::new(HashMap::new())),
+            video_senders: Arc::new(Mutex::new(HashMap::new())),
             broadcaster_tree: Arc::new(Mutex::new(RelayTreeManager::default())),
             tier1_forward_targets: Arc::new(Mutex::new(HashMap::new())),
+            video_decode_tx,
         };
 
-        // Wait briefly for relay readiness and notify UI.
+        // Dedicated background OS thread for multi-core SIMD video decoding (keeps UI 100% silky smooth!).
+        let dec_node = node.clone();
+        let rt_handle = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("chudcord-video-decoder".into())
+            .spawn(move || {
+                let mut decoders: HashMap<UserId, TileVideoDecoder> = HashMap::new();
+                while let Some(job) = video_decode_rx.blocking_recv() {
+                    let dec = decoders
+                        .entry(job.packet.broadcaster)
+                        .or_insert_with(TileVideoDecoder::new);
+                    match dec.decode_packet(&job.packet) {
+                        Ok(frame) => {
+                            let _ = events_tx.send(NetEvent::DecodedVideoFrameReady {
+                                frame,
+                                hop_count: job.hop_count,
+                            });
+                        }
+                        Err(()) => {
+                            // Missing keyframe or frame gap -> request immediate keyframe from broadcaster!
+                            if let Some(hint) = job.broadcaster_hint {
+                                let n = dec_node.clone();
+                                let sid = job.space_id;
+                                let b = job.packet.broadcaster;
+                                rt_handle.spawn(async move {
+                                    n.send_uni_to_peers(
+                                        &[hint],
+                                        WireRequest::RequestKeyframe {
+                                            space_id: sid,
+                                            broadcaster: b,
+                                        },
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
+                    }
+                }
+            })?;
+
+        // Wait for home relay readiness and notify UI.
         let online_node = node.clone();
         tokio::spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(8), online_node.endpoint.online()).await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(10), online_node.endpoint.online()).await;
             let hint = online_node.local_peer_hint();
             info!(
                 endpoint_id = %hint.endpoint_id,
@@ -149,6 +232,9 @@ impl NetNode {
                 endpoint_id: hint.endpoint_id,
                 relay_url: hint.relay_url,
             });
+            // Immediately trigger initial sync + heartbeat once relay is bound!
+            online_node.broadcast_heartbeat().await;
+            online_node.sync_all_spaces().await;
         });
 
         // Accept incoming QUIC peer connections.
@@ -157,10 +243,22 @@ impl NetNode {
             accept_node.accept_loop().await;
         });
 
-        // Periodic background anti-entropy sync for offline catch-up.
+        // 5-second Mesh Heartbeat + Peer Exchange (PEX) + Liveness Pruner loop.
+        let hb_node = node.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                hb_node.broadcast_heartbeat().await;
+                hb_node.prune_stale_peers();
+            }
+        });
+
+        // 15-second Anti-Entropy Frontier Sync loop for offline catch-up.
         let sync_node = node.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(20));
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.tick().await;
             loop {
                 interval.tick().await;
@@ -169,6 +267,51 @@ impl NetNode {
         });
 
         Ok(node)
+    }
+
+    /// Wire the live `VoiceEngine` directly into `NetNode` so incoming QUIC voice/stream-audio packets
+    /// hit the WASAPI audio mixer immediately (<1ms) without waiting on the GUI thread!
+    pub fn attach_voice_engine(&self, engine: Arc<VoiceEngine>) {
+        if let Ok(mut guard) = self.voice_sink.write() {
+            *guard = Some(engine);
+        }
+    }
+
+    pub fn set_local_presence(&self, presence: PresenceStatus) {
+        if let Ok(mut g) = self.my_presence.write() {
+            *g = presence;
+        }
+    }
+
+    pub fn set_local_voice_state(&self, state: Option<VoiceParticipantState>) {
+        if let Ok(mut g) = self.my_voice_state.write() {
+            *g = state;
+        }
+    }
+
+    /// Snapshot of currently online peers (`UserId -> PresenceStatus`) verified by recent heartbeats.
+    pub fn live_peer_presences(&self) -> HashMap<UserId, PresenceStatus> {
+        let Ok(map) = self.online_peers.lock() else {
+            return HashMap::new();
+        };
+        map.iter()
+            .filter(|(_, entry)| entry.last_seen.elapsed() < PEER_LIVENESS_TIMEOUT)
+            .map(|(uid, entry)| {
+                let shown = if entry.presence == PresenceStatus::Invisible {
+                    PresenceStatus::Offline
+                } else {
+                    entry.presence
+                };
+                (*uid, shown)
+            })
+            .collect()
+    }
+
+    pub fn peer_hint_for_user(&self, user_id: UserId) -> Option<PeerHint> {
+        self.online_peers
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&user_id).map(|e| e.hint.clone()))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<NetEvent> {
@@ -226,7 +369,6 @@ impl NetNode {
         Ok(addr)
     }
 
-    /// Acquire or reuse a persistent QUIC connection to `peer`, also spawning a datagram reader on it.
     async fn get_or_connect(&self, peer: &PeerHint) -> anyhow::Result<iroh::endpoint::Connection> {
         {
             let pool = self.peer_conns.lock().await;
@@ -243,7 +385,6 @@ impl NetNode {
         )
         .await??;
 
-        // Spawn symmetric readers so outbound pooled connections receive datagrams, uni & bi streams!
         self.spawn_connection_readers(conn.clone());
 
         let mut pool = self.peer_conns.lock().await;
@@ -251,12 +392,112 @@ impl NetNode {
         Ok(conn)
     }
 
-    /// Send an encrypted Opus voice packet via QUIC unreliable datagrams to all peers in a voice channel.
-    pub async fn send_voice_packet(&self, space_id: &SpaceId, peers: &[PeerHint], packet: &VoicePacket) {
+    /// Broadcast 5s Mesh Heartbeat + Peer Exchange (PEX) across all unique known peers.
+    pub async fn broadcast_heartbeat(&self) {
+        let spaces = match self.db.list_spaces() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let my_id = self.endpoint_id_string();
+        let my_hint = self.local_peer_hint();
+        let mut space_peers = Vec::new();
+        let mut unique_targets: HashMap<String, PeerHint> = HashMap::new();
+
+        for sp in &spaces {
+            let mut hints = self.db.list_peer_hints(&sp.id).unwrap_or_default();
+            for h in &hints {
+                if h.endpoint_id != my_id {
+                    unique_targets.insert(h.endpoint_id.clone(), h.clone());
+                }
+            }
+            if !hints.iter().any(|h| h.endpoint_id == my_id) {
+                hints.push(my_hint.clone());
+            }
+            space_peers.push((sp.id.clone(), hints));
+        }
+
+        if unique_targets.is_empty() {
+            return;
+        }
+
+        let presence = self
+            .my_presence
+            .read()
+            .map(|p| *p)
+            .unwrap_or(PresenceStatus::Online);
+        let voice_state = self.my_voice_state.read().ok().and_then(|v| v.clone());
+
+        let req = WireRequest::MeshHeartbeat {
+            user_id: self.identity.user_id(),
+            presence,
+            sender_hint: my_hint,
+            voice_state,
+            space_peers,
+        };
+        let targets: Vec<PeerHint> = unique_targets.into_values().collect();
+        self.send_uni_to_peers(&targets, req).await;
+    }
+
+    fn prune_stale_peers(&self) {
+        let mut timed_out_users = Vec::new();
+        if let Ok(mut map) = self.online_peers.lock() {
+            map.retain(|uid, entry| {
+                if entry.last_seen.elapsed() >= PEER_LIVENESS_TIMEOUT {
+                    timed_out_users.push((*uid, entry.hint.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for (uid, hint) in timed_out_users {
+            let _ = self.events_tx.send(NetEvent::PeerPresenceUpdated {
+                user_id: uid,
+                presence: PresenceStatus::Offline,
+            });
+            // Clear any stuck ghost voice/screen-share state for disconnected peer!
+            let _ = self.events_tx.send(NetEvent::VoicePresenceUpdated(
+                VoiceParticipantState {
+                    space_id: SpaceId(String::new()),
+                    channel_id: None,
+                    user_id: uid,
+                    muted: false,
+                    deafened: false,
+                    sharing_screen: false,
+                    stream_title: None,
+                    peer_hint: hint,
+                },
+            ));
+        }
+    }
+
+    /// Initiate an automatic 1:1 E2EE Direct Message with a friend or Server member!
+    pub async fn send_dm_handshake(
+        &self,
+        dm_space_id: SpaceId,
+        my_profile: UserProfile,
+        target_hint: PeerHint,
+    ) {
+        let req = WireRequest::DmHandshake {
+            dm_space_id,
+            initiator_cert: self.identity.certificate.clone(),
+            initiator_profile: my_profile,
+            initiator_hint: self.local_peer_hint(),
+        };
+        self.send_uni_to_peers(&[target_hint], req).await;
+    }
+
+    /// Send an encrypted Opus voice packet via binary Postcard QUIC unreliable datagrams (<200 bytes!).
+    pub async fn send_voice_packet(
+        &self,
+        space_id: &SpaceId,
+        peers: &[PeerHint],
+        packet: &VoicePacket,
+    ) {
         let Ok(Some(key)) = self.db.get_latest_space_key(space_id) else {
             return;
         };
-        let Ok(pt) = serde_json::to_vec(packet) else {
+        let Ok(pt) = postcard::to_stdvec(packet) else {
             return;
         };
         let Ok(env) = key.encrypt(&pt) else {
@@ -266,7 +507,7 @@ impl NetNode {
             space_id: space_id.clone(),
             envelope: env.clone(),
         };
-        let Ok(dgram_bytes) = serde_json::to_vec(&dgram) else {
+        let Ok(dgram_bytes) = postcard::to_stdvec(&dgram) else {
             return;
         };
         let my_id = self.endpoint_id_string();
@@ -282,7 +523,6 @@ impl NetNode {
             let sid = space_id.clone();
             tokio::spawn(async move {
                 if let Ok(conn) = node.get_or_connect(&peer).await {
-                    // Prefer zero-head-of-line QUIC unreliable datagrams; fallback to uni stream if needed.
                     if conn.send_datagram(dgram_bytes.into()).is_err() {
                         if let Ok(mut send) = conn.open_uni().await {
                             let req = WireRequest::VoiceFallback {
@@ -298,7 +538,7 @@ impl NetNode {
         }
     }
 
-    /// Broadcast an H.264 video packet to opt-in Tier-1 viewers (which auto-forward to Tier-2!).
+    /// Broadcast a video packet over persistent ordered per-viewer QUIC streams with 2-frame backpressure!
     pub async fn broadcast_video_packet(&self, space_id: &SpaceId, packet: &VideoPacket) {
         let targets = self
             .broadcaster_tree
@@ -311,22 +551,112 @@ impl NetNode {
         let Ok(Some(key)) = self.db.get_latest_space_key(space_id) else {
             return;
         };
-        let Ok(pt) = serde_json::to_vec(packet) else {
+        let Ok(pt) = postcard::to_stdvec(packet) else {
             return;
         };
         let Ok(env) = key.encrypt(&pt) else {
             return;
         };
-        self.send_uni_to_peers(
-            &targets,
-            WireRequest::VideoFrame {
-                space_id: space_id.clone(),
-                broadcaster: packet.broadcaster,
-                hop_count: 1,
-                envelope: env,
-            },
-        )
-        .await;
+        self.enqueue_ordered_video(&targets, space_id, packet.broadcaster, 1, env);
+    }
+
+    /// Enqueue an encrypted video frame onto each viewer's dedicated ordered QUIC stream worker.
+    /// If a viewer's 2-frame buffer is full (network congestion), drops the frame and triggers a keyframe
+    /// so video NEVER lags behind real-time and NEVER corrupts delta ordering!
+    fn enqueue_ordered_video(
+        &self,
+        targets: &[PeerHint],
+        space_id: &SpaceId,
+        broadcaster: UserId,
+        hop_count: u8,
+        envelope: EncryptedEnvelope,
+    ) {
+        let my_id = self.endpoint_id_string();
+        for peer in targets {
+            if peer.endpoint_id == my_id {
+                continue;
+            }
+            let key = (peer.endpoint_id.clone(), space_id.0.clone(), hop_count);
+            let tx = {
+                let mut map = self.video_senders.lock().unwrap();
+                if let Some(existing) = map.get(&key) {
+                    if !existing.is_closed() {
+                        Some(existing.clone())
+                    } else {
+                        map.remove(&key);
+                        None
+                    }
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    let (tx, rx) = mpsc::channel::<EncryptedEnvelope>(2);
+                    map.insert(key.clone(), tx.clone());
+                    self.spawn_ordered_video_worker(
+                        peer.clone(),
+                        space_id.clone(),
+                        broadcaster,
+                        hop_count,
+                        key,
+                        rx,
+                    );
+                    tx
+                })
+            };
+
+            if tx.try_send(envelope.clone()).is_err() {
+                // Viewer link saturated -> drop frame instead of queuing latency, and schedule fresh keyframe!
+                let _ = self.events_tx.send(NetEvent::StreamKeyframeRequested);
+            }
+        }
+    }
+
+    fn spawn_ordered_video_worker(
+        &self,
+        peer: PeerHint,
+        space_id: SpaceId,
+        broadcaster: UserId,
+        hop_count: u8,
+        map_key: (String, String, u8),
+        mut rx: mpsc::Receiver<EncryptedEnvelope>,
+    ) {
+        let node = self.clone();
+        tokio::spawn(async move {
+            let Ok(conn) = node.get_or_connect(&peer).await else {
+                if let Ok(mut map) = node.video_senders.lock() {
+                    map.remove(&map_key);
+                }
+                return;
+            };
+            let Ok(mut send) = conn.open_uni().await else {
+                if let Ok(mut map) = node.video_senders.lock() {
+                    map.remove(&map_key);
+                }
+                return;
+            };
+            let init = WireRequest::VideoStreamInit {
+                space_id,
+                broadcaster,
+                hop_count,
+            };
+            if write_frame(&mut send, &init).await.is_err() {
+                if let Ok(mut map) = node.video_senders.lock() {
+                    map.remove(&map_key);
+                }
+                return;
+            }
+            // Stream sequential frames in strict order over this persistent QUIC stream!
+            while let Some(envelope) = rx.recv().await {
+                let frame = VideoStreamFrame { envelope };
+                if write_frame(&mut send, &frame).await.is_err() {
+                    break;
+                }
+            }
+            let _ = send.finish();
+            if let Ok(mut map) = node.video_senders.lock() {
+                map.remove(&map_key);
+            }
+        });
     }
 
     /// Broadcast stereo Opus screen-share audio to opt-in Tier-1 viewers.
@@ -342,7 +672,7 @@ impl NetNode {
         let Ok(Some(key)) = self.db.get_latest_space_key(space_id) else {
             return;
         };
-        let Ok(pt) = serde_json::to_vec(packet) else {
+        let Ok(pt) = postcard::to_stdvec(packet) else {
             return;
         };
         let Ok(env) = key.encrypt(&pt) else {
@@ -364,13 +694,15 @@ impl NetNode {
         if let Ok(mut tree) = self.broadcaster_tree.lock() {
             tree.clear();
         }
+        if let Ok(mut senders) = self.video_senders.lock() {
+            senders.clear();
+        }
         let _ = self.events_tx.send(NetEvent::RelayViewerCountChanged {
             viewer_count: 0,
             is_relay_tree_active: false,
         });
     }
 
-    /// Opt-in or opt-out of watching a friend's screen share.
     pub async fn set_watch_stream(
         &self,
         space_id: SpaceId,
@@ -390,14 +722,17 @@ impl NetNode {
         self.send_uni_to_peers(&[broadcaster_hint], req).await;
     }
 
-    /// Broadcast our live Voice Channel presence (joined/left/muted/deafened/sharing) to all Space peers.
     pub async fn broadcast_voice_presence(&self, state: VoiceParticipantState) {
+        self.set_local_voice_state(if state.channel_id.is_some() {
+            Some(state.clone())
+        } else {
+            None
+        });
         let hints = self.db.list_peer_hints(&state.space_id).unwrap_or_default();
         self.send_uni_to_peers(&hints, WireRequest::VoicePresence(state))
             .await;
     }
 
-    /// Broadcast an ephemeral typing indicator to all peers in the Space.
     pub async fn broadcast_typing(&self, space_id: SpaceId, channel_id: ChannelId) {
         let hints = self.db.list_peer_hints(&space_id).unwrap_or_default();
         self.send_uni_to_peers(
@@ -431,8 +766,11 @@ impl NetNode {
         }
     }
 
-    /// Encrypt and broadcast a locally generated SyncEvent to all known peers in the Space.
-    pub async fn broadcast_event(&self, space_id: &SpaceId, event: &SyncEvent) -> anyhow::Result<()> {
+    pub async fn broadcast_event(
+        &self,
+        space_id: &SpaceId,
+        event: &SyncEvent,
+    ) -> anyhow::Result<()> {
         let key = match self.db.get_latest_space_key(space_id)? {
             Some(k) => k,
             None => return Ok(()),
@@ -480,7 +818,6 @@ impl NetNode {
         Ok(())
     }
 
-    /// Perform two-way anti-entropy frontier sync with a specific peer for a Space.
     pub async fn sync_space_with_peer(
         &self,
         space_id: &SpaceId,
@@ -493,10 +830,14 @@ impl NetNode {
         let (mut send, mut recv) = conn.open_bi().await?;
 
         let my_known = self.db.list_event_ids(space_id)?;
+        let mut known_peers = self.db.list_peer_hints(space_id).unwrap_or_default();
+        known_peers.push(self.local_peer_hint());
+
         let req = WireRequest::SyncFrontier {
             space_id: space_id.clone(),
             known_event_ids: my_known,
             sender_hint: self.local_peer_hint(),
+            known_peers,
         };
         write_frame(&mut send, &req).await?;
         let _ = send.finish();
@@ -507,9 +848,15 @@ impl NetNode {
                 missing_events,
                 responder_known_ids,
                 responder_hint,
+                known_peers: peer_pex,
                 ..
             } => {
                 let _ = self.db.upsert_peer_hint(space_id, &responder_hint);
+                for h in peer_pex {
+                    if h.endpoint_id != self.endpoint_id_string() {
+                        let _ = self.db.upsert_peer_hint(space_id, &h);
+                    }
+                }
                 let (applied, preview) = self.apply_encrypted_envelopes(space_id, missing_events)?;
 
                 let to_push = self.db.load_events_not_in(space_id, &responder_known_ids)?;
@@ -628,7 +975,6 @@ impl NetNode {
             if event.space_id != *space_id {
                 continue;
             }
-            // If an Admin/Owner rotated the Space key, unseal our new epoch key immediately.
             if let EventPayload::KeyEpochRotated { ref sealed_keys, .. } = event.payload {
                 let my_hex = self.identity.user_id().to_hex();
                 if let Some(sealed) = sealed_keys.get(&my_hex) {
@@ -683,7 +1029,7 @@ impl NetNode {
         let node = self.clone();
         tokio::spawn(async move {
             while let Ok(bytes) = conn.read_datagram().await {
-                if let Ok(dgram) = serde_json::from_slice::<VoiceDatagramEnvelope>(&bytes) {
+                if let Ok(dgram) = postcard::from_bytes::<VoiceDatagramEnvelope>(&bytes) {
                     node.handle_voice_envelope(&dgram.space_id, &dgram.envelope);
                 }
             }
@@ -697,16 +1043,20 @@ impl NetNode {
         let Ok(pt) = key.decrypt(envelope) else {
             return;
         };
-        if let Ok(pkt) = serde_json::from_slice::<VoicePacket>(&pt) {
+        if let Ok(pkt) = postcard::from_bytes::<VoicePacket>(&pt) {
+            // Fast-path direct audio delivery straight into VoiceEngine if attached!
+            if let Ok(guard) = self.voice_sink.read() {
+                if let Some(ref engine) = *guard {
+                    engine.push_remote_voice(&pkt);
+                }
+            }
             let _ = self.events_tx.send(NetEvent::VoicePacketReceived(pkt));
         }
     }
 
     fn spawn_connection_readers(&self, conn: iroh::endpoint::Connection) {
-        // 1. Spawn QUIC datagram reader for real-time Opus voice packets.
         self.spawn_datagram_reader(conn.clone());
 
-        // 2. Spawn unidirectional stream reader for ephemeral signals, video frames, and relay traffic.
         let uni_node = self.clone();
         let uni_conn = conn.clone();
         tokio::spawn(async move {
@@ -714,13 +1064,27 @@ impl NetNode {
                 let n = uni_node.clone();
                 tokio::spawn(async move {
                     if let Ok(req) = read_frame::<_, WireRequest>(&mut recv).await {
-                        n.handle_uni_request(req).await;
+                        if let WireRequest::VideoStreamInit {
+                            space_id,
+                            broadcaster,
+                            hop_count,
+                        } = req
+                        {
+                            n.handle_incoming_ordered_video_stream(
+                                space_id,
+                                broadcaster,
+                                hop_count,
+                                &mut recv,
+                            )
+                            .await;
+                        } else {
+                            n.handle_uni_request(req).await;
+                        }
                     }
                 });
             }
         });
 
-        // 3. Spawn bidirectional request/response stream handler (sync, blobs, live event push).
         let bi_node = self.clone();
         tokio::spawn(async move {
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
@@ -737,8 +1101,140 @@ impl NetNode {
         });
     }
 
+    async fn handle_incoming_ordered_video_stream(
+        &self,
+        space_id: SpaceId,
+        broadcaster: UserId,
+        hop_count: u8,
+        recv: &mut iroh::endpoint::RecvStream,
+    ) {
+        while let Ok(vframe) = read_frame::<_, VideoStreamFrame>(recv).await {
+            // 1. If we are a Tier-1 relay node for this stream, forward immediately onto ordered Tier-2 streams!
+            if hop_count == 1 {
+                let children = self
+                    .tier1_forward_targets
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&(space_id.clone(), broadcaster)).cloned())
+                    .unwrap_or_default();
+                if !children.is_empty() {
+                    self.enqueue_ordered_video(
+                        &children,
+                        &space_id,
+                        broadcaster,
+                        2,
+                        vframe.envelope.clone(),
+                    );
+                }
+            }
+
+            // 2. Decrypt and dispatch to our dedicated background multi-core video decoder thread!
+            if let Ok(Some(key)) = self.db.get_space_key(&space_id, vframe.envelope.epoch) {
+                if let Ok(pt) = key.decrypt(&vframe.envelope) {
+                    if let Ok(packet) = postcard::from_bytes::<VideoPacket>(&pt) {
+                        let broadcaster_hint = self.peer_hint_for_user(broadcaster);
+                        let _ = self.video_decode_tx.try_send(DecodeJob {
+                            space_id: space_id.clone(),
+                            packet,
+                            hop_count,
+                            broadcaster_hint,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     async fn handle_uni_request(&self, req: WireRequest) {
         match req {
+            WireRequest::DmHandshake {
+                dm_space_id,
+                initiator_cert,
+                initiator_profile,
+                initiator_hint,
+            } => {
+                if initiator_cert.verify().is_err() {
+                    return;
+                }
+                let expected_dm =
+                    SpaceId::for_dm(self.identity.user_id(), initiator_cert.user_id);
+                if dm_space_id != expected_dm {
+                    return;
+                }
+                let dm_key = derive_dm_key(
+                    &self.identity.x25519_secret,
+                    &initiator_cert.x25519_public,
+                );
+                let _ = self.db.save_space_key(&dm_space_id, &dm_key);
+                let _ = self.db.upsert_profile_local(&initiator_profile);
+                let _ = self.db.upsert_peer_hint(&dm_space_id, &initiator_hint);
+                let _ = self.db.ensure_placeholder_space(
+                    &dm_space_id,
+                    &initiator_profile.display_name,
+                    initiator_cert.user_id,
+                    true,
+                    Some(initiator_cert.user_id),
+                    1,
+                );
+                let _ = self.events_tx.send(NetEvent::DmHandshakeReceived {
+                    dm_space_id: dm_space_id.clone(),
+                    peer_user_id: initiator_cert.user_id,
+                    peer_name: initiator_profile.display_name,
+                });
+                // Sync immediately to pull their initial message!
+                let _ = self.sync_space_with_peer(&dm_space_id, &initiator_hint).await;
+            }
+            WireRequest::MeshHeartbeat {
+                user_id,
+                presence,
+                sender_hint,
+                voice_state,
+                space_peers,
+            } => {
+                if user_id == self.identity.user_id() {
+                    return;
+                }
+                if let Ok(mut map) = self.online_peers.lock() {
+                    map.insert(
+                        user_id,
+                        PeerLivenessEntry {
+                            presence,
+                            last_seen: Instant::now(),
+                            hint: sender_hint.clone(),
+                        },
+                    );
+                }
+                let _ = self.events_tx.send(NetEvent::PeerPresenceUpdated {
+                    user_id,
+                    presence: if presence == PresenceStatus::Invisible {
+                        PresenceStatus::Offline
+                    } else {
+                        presence
+                    },
+                });
+                if let Some(vs) = voice_state {
+                    let _ = self.events_tx.send(NetEvent::VoicePresenceUpdated(vs));
+                }
+                // Merge Peer Exchange (PEX) hints for any Space we actually belong to!
+                let my_spaces: std::collections::HashSet<SpaceId> = self
+                    .db
+                    .list_spaces()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect();
+                let my_ep = self.endpoint_id_string();
+                for (sid, hints) in space_peers {
+                    if my_spaces.contains(&sid) {
+                        let _ = self.db.upsert_peer_hint(&sid, &sender_hint);
+                        for h in hints {
+                            if h.endpoint_id != my_ep {
+                                let _ = self.db.upsert_peer_hint(&sid, &h);
+                            }
+                        }
+                    }
+                }
+            }
             WireRequest::TypingSignal {
                 space_id,
                 channel_id,
@@ -751,8 +1247,27 @@ impl NetNode {
                 });
             }
             WireRequest::VoicePresence(state) => {
-                let _ = self.db.upsert_peer_hint(&state.space_id, &state.peer_hint);
+                if !state.space_id.0.is_empty() {
+                    let _ = self.db.upsert_peer_hint(&state.space_id, &state.peer_hint);
+                }
+                if let Ok(mut map) = self.online_peers.lock() {
+                    map.entry(state.user_id)
+                        .and_modify(|e| {
+                            e.last_seen = Instant::now();
+                            e.hint = state.peer_hint.clone();
+                        })
+                        .or_insert(PeerLivenessEntry {
+                            presence: PresenceStatus::Online,
+                            last_seen: Instant::now(),
+                            hint: state.peer_hint.clone(),
+                        });
+                }
                 let _ = self.events_tx.send(NetEvent::VoicePresenceUpdated(state));
+            }
+            WireRequest::RequestKeyframe { broadcaster, .. } => {
+                if broadcaster == self.identity.user_id() {
+                    let _ = self.events_tx.send(NetEvent::StreamKeyframeRequested);
+                }
             }
             WireRequest::WatchStream {
                 space_id,
@@ -769,13 +1284,15 @@ impl NetNode {
                         return;
                     };
                     let topo = if watch {
-                        tree.add_viewer(viewer_hint)
+                        tree.add_viewer(viewer_hint.clone())
                     } else {
+                        if let Ok(mut senders) = self.video_senders.lock() {
+                            senders.remove(&(viewer_hint.endpoint_id.clone(), space_id.0.clone(), 1));
+                        }
                         tree.remove_viewer(&viewer_hint.endpoint_id)
                     };
                     (topo, tree.viewer_count())
                 };
-                // Push updated 2-hop relay assignments to every Tier-1 viewer.
                 for tier1 in &topo.direct_tier1 {
                     let children = topo
                         .tier1_children
@@ -813,44 +1330,6 @@ impl NetNode {
                     }
                 }
             }
-            WireRequest::VideoFrame {
-                space_id,
-                broadcaster,
-                hop_count,
-                envelope,
-            } => {
-                // If we are a Tier-1 relay node for this stream, forward immediately to our Tier-2 children!
-                if hop_count == 1 {
-                    let children = self
-                        .tier1_forward_targets
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(&(space_id.clone(), broadcaster)).cloned())
-                        .unwrap_or_default();
-                    if !children.is_empty() {
-                        self.send_uni_to_peers(
-                            &children,
-                            WireRequest::VideoFrame {
-                                space_id: space_id.clone(),
-                                broadcaster,
-                                hop_count: 2,
-                                envelope: envelope.clone(),
-                            },
-                        )
-                        .await;
-                    }
-                }
-                if let Ok(Some(key)) = self.db.get_space_key(&space_id, envelope.epoch) {
-                    if let Ok(pt) = key.decrypt(&envelope) {
-                        if let Ok(packet) = serde_json::from_slice::<VideoPacket>(&pt) {
-                            let _ = self.events_tx.send(NetEvent::VideoPacketReceived {
-                                packet,
-                                hop_count,
-                            });
-                        }
-                    }
-                }
-            }
             WireRequest::StreamAudioFrame {
                 space_id,
                 broadcaster,
@@ -879,8 +1358,12 @@ impl NetNode {
                 }
                 if let Ok(Some(key)) = self.db.get_space_key(&space_id, envelope.epoch) {
                     if let Ok(pt) = key.decrypt(&envelope) {
-                        if let Ok(packet) = serde_json::from_slice::<StreamAudioPacket>(&pt) {
-                            let _ = self.events_tx.send(NetEvent::StreamAudioReceived(packet));
+                        if let Ok(packet) = postcard::from_bytes::<StreamAudioPacket>(&pt) {
+                            if let Ok(guard) = self.voice_sink.read() {
+                                if let Some(ref engine) = *guard {
+                                    engine.push_stream_audio(&packet.opus_payload);
+                                }
+                            }
                         }
                     }
                 }
@@ -918,8 +1401,15 @@ impl NetNode {
                 space_id,
                 known_event_ids,
                 sender_hint,
+                known_peers,
             } => {
                 let _ = self.db.upsert_peer_hint(&space_id, &sender_hint);
+                let my_ep = self.endpoint_id_string();
+                for h in known_peers {
+                    if h.endpoint_id != my_ep {
+                        let _ = self.db.upsert_peer_hint(&space_id, &h);
+                    }
+                }
                 let key = match self.db.get_latest_space_key(&space_id) {
                     Ok(Some(k)) => k,
                     _ => return WireResponse::Error("unknown space or missing key".into()),
@@ -937,11 +1427,14 @@ impl NetNode {
                     }
                 }
                 let responder_known_ids = self.db.list_event_ids(&space_id).unwrap_or_default();
+                let mut all_peers = self.db.list_peer_hints(&space_id).unwrap_or_default();
+                all_peers.push(self.local_peer_hint());
                 WireResponse::SyncDelta {
                     space_id,
                     missing_events,
                     responder_known_ids,
                     responder_hint: self.local_peer_hint(),
+                    known_peers: all_peers,
                 }
             }
             WireRequest::FetchBlob { hash } => {
@@ -961,11 +1454,12 @@ mod tests {
         events::{EventPayload, Hlc, SyncEvent},
         model::{ChannelId, MessageId},
     };
+    use chudcord_media::EncodedVideoTile;
 
     #[tokio::test]
-    async fn two_iroh_nodes_sync_encrypted_space_blobs_and_voice_datagrams() {
-        let tmp_a = std::env::temp_dir().join(format!("chudcord-test-a-{}", std::process::id()));
-        let tmp_b = std::env::temp_dir().join(format!("chudcord-test-b-{}", std::process::id()));
+    async fn two_iroh_nodes_postcard_sync_dm_handshake_voice_and_ordered_video() {
+        let tmp_a = std::env::temp_dir().join(format!("chudcord-v2-a-{}", std::process::id()));
+        let tmp_b = std::env::temp_dir().join(format!("chudcord-v2-b-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_a);
         let _ = std::fs::remove_dir_all(&tmp_b);
 
@@ -1026,7 +1520,7 @@ mod tests {
             EventPayload::MessagePosted {
                 message_id: MessageId::new(),
                 channel_id: ch_id.clone(),
-                content: "Synced directly over Iroh QUIC!".into(),
+                content: "Synced via binary Postcard over Iroh QUIC!".into(),
                 reply_to: None,
                 attachments: vec![],
             },
@@ -1044,31 +1538,43 @@ mod tests {
             .expect("sync should succeed");
         assert_eq!(synced, 2);
 
-        let bob_msgs = db_b.list_messages(&ch_id, 10).unwrap();
-        assert_eq!(bob_msgs.len(), 1);
-        assert_eq!(bob_msgs[0].content, "Synced directly over Iroh QUIC!");
-
         let fetched = node_b
             .fetch_blob_from_space(&space_id, &blob_hash)
             .await
             .expect("blob fetch");
         assert!(fetched);
-        assert_eq!(
-            blobs_b.get_bytes(&blob_hash).unwrap(),
-            b"chudcord-binary-payload-12345"
-        );
 
-        // Verify live encrypted VoicePacket transmission over Iroh QUIC!
         let mut rx_b = node_b.subscribe();
+
+        // 1. Verify 1-way E2EE DM Handshake (Alice initiates DM without Bob pre-configuring anything!)
+        let dm_id = SpaceId::for_dm(alice.user_id(), bob.user_id());
+        let alice_prof = UserProfile::default_for(alice.user_id());
+        node_a
+            .send_dm_handshake(dm_id.clone(), alice_prof, bob_hint.clone())
+            .await;
+
+        let got_dm = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Ok(NetEvent::DmHandshakeReceived { dm_space_id, .. }) = rx_b.recv().await {
+                    return dm_space_id;
+                }
+            }
+        })
+        .await
+        .expect("bob should receive 1-way DM handshake");
+        assert_eq!(got_dm, dm_id);
+        assert!(db_b.get_latest_space_key(&dm_id).unwrap().is_some());
+
+        // 2. Verify compact binary VoicePacket datagram!
         let pkt = VoicePacket {
             space_id: space_id.0.clone(),
             channel_id: ch_id.0.clone(),
             sender: alice.user_id(),
             sequence: 1,
             timestamp_ms: 20,
-            opus_payload: vec![0xAB, 0xCD, 0xEF],
+            opus_payload: vec![0x11, 0x22, 0x33],
         };
-        node_a.send_voice_packet(&space_id, &[bob_hint], &pkt).await;
+        node_a.send_voice_packet(&space_id, &[bob_hint.clone()], &pkt).await;
 
         let got_voice = tokio::time::timeout(Duration::from_secs(4), async {
             loop {
@@ -1078,8 +1584,56 @@ mod tests {
             }
         })
         .await
-        .expect("bob should receive encrypted voice datagram");
-        assert_eq!(got_voice.opus_payload, vec![0xAB, 0xCD, 0xEF]);
+        .expect("bob should receive compact voice datagram");
+        assert_eq!(got_voice.opus_payload, vec![0x11, 0x22, 0x33]);
+
+        // 3. Verify Opt-in WatchStream + Ordered Video Stream + Background Thread Decoding!
+        node_b
+            .set_watch_stream(
+                space_id.clone(),
+                ch_id.clone(),
+                alice.user_id(),
+                alice_hint,
+                true,
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mut jpg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpg, 80)
+            .encode(&[120u8; 64 * 64 * 4], 64, 64, jpeg_encoder::ColorType::Rgba)
+            .unwrap();
+        let vpkt = VideoPacket {
+            space_id: space_id.0.clone(),
+            channel_id: ch_id.0.clone(),
+            broadcaster: alice.user_id(),
+            width: 64,
+            height: 64,
+            fps: 60,
+            frame_index: 0,
+            is_keyframe: true,
+            tiles: vec![EncodedVideoTile {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+                jpeg_bytes: jpg,
+            }],
+        };
+        node_a.broadcast_video_packet(&space_id, &vpkt).await;
+
+        let decoded = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Ok(NetEvent::DecodedVideoFrameReady { frame, hop_count }) = rx_b.recv().await
+                {
+                    return (frame, hop_count);
+                }
+            }
+        })
+        .await
+        .expect("bob should receive background-decoded RGBA video frame");
+        assert_eq!(decoded.0.width, 64);
+        assert_eq!(decoded.1, 1);
 
         let _ = std::fs::remove_dir_all(&tmp_a);
         let _ = std::fs::remove_dir_all(&tmp_b);

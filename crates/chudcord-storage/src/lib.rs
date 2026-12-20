@@ -23,6 +23,8 @@ pub enum StorageError {
     Serialization(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("blob integrity mismatch: {0}")]
+    Integrity(String),
 }
 
 pub type StorageResult<T> = Result<T, StorageError>;

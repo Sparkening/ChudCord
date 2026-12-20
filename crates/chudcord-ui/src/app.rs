@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chudcord_core::{
-    config::AppConfig,
+    config::{AppConfig, ProfileConnection, RegisteredGame},
     crypto::{derive_dm_key, seal_space_key_for_member, SpaceKey},
     events::{EventPayload, Hlc, SyncEvent},
     identity::{LocalIdentity, UserId},
@@ -16,16 +16,26 @@ use chudcord_core::{
     theme::{ChudTheme, MessageDensity},
 };
 use chudcord_media::{
-    AudioDeviceInfo, CapturedThumbnail, DecodedVideoFrame, H264VideoDecoder, ScreenShareEngine,
+    AudioDeviceInfo, CapturedThumbnail, DecodedVideoFrame, ScreenShareEngine,
     SoundCue, SoundPlayer, StreamOutboundPacket, VideoPreset, VoiceEngine, VoiceSettingsSnapshot,
 };
 use chudcord_net::{NetEvent, NetNode, VoiceParticipantState};
 use chudcord_storage::{AppPaths, BlobStore, ConfigStore, Database, IdentityStore, ThemeStore};
 use iced::{
+    animation::Easing,
     clipboard, keyboard, time,
-    widget::{image, markdown},
-    window, Subscription, Task, Theme,
+    widget::{image, markdown, operation},
+    window, Animation, Subscription, Task, Theme,
 };
+
+pub const CHAT_SCROLL_ID: &str = "chudcord-chat-scroll";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendsTab {
+    Online,
+    All,
+    AddFriend,
+}
 
 use crate::{
     desktop::{DesktopBridge, DesktopEvent},
@@ -41,12 +51,30 @@ pub enum ActiveScreen {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
-    Profile,
-    Appearance,
+    ProfileEditor,
+    Account,
+    DataPrivacy,
+    Notifications,
     VoiceVideo,
-    Keybinds,
-    NetworkPrivacy,
-    StorageIdentity,
+    Appearance,
+    Accessibility,
+    KeybindsSystem,
+    RegisteredGames,
+    StorageCache,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileEditorTab {
+    Board,
+    Activity,
+    Wishlist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountEditField {
+    DisplayName,
+    Handle,
+    Pronouns,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,13 +121,23 @@ pub enum KeybindField {
     SearchMessages,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfilePopoutAnchor {
+    BottomLeft,
+    MemberList,
+    Center,
+}
+
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
     SpaceModal(SpaceModalTab),
     SharePicker(SharePickerTab),
     SpaceSettings,
     QuickSwitcher,
-    ProfilePopout(UserId),
+    ProfilePopout {
+        user_id: UserId,
+        anchor: ProfilePopoutAnchor,
+    },
     ImageLightbox { hash: BlobHash, filename: String },
 }
 
@@ -110,10 +148,34 @@ pub enum Message {
     NetEventReceived(NetEvent),
     DesktopEventReceived(DesktopEvent),
     MediaTick,
+    AnimationTick(Instant),
     KeyboardEvent(keyboard::Event),
     TriggerManualSync,
 
     // Navigation & overlays
+    OpenHome,
+    SelectFriendsTab(FriendsTab),
+    ToggleServerMenu,
+    ToggleCollapseText,
+    ToggleCollapseVoice,
+    HoverMessage(Option<MessageId>),
+    UnhoverMessage(MessageId),
+    OpenNewChannel(ChannelKind),
+    StartEditTopic,
+    TopicDraftChanged(String),
+    SaveTopic,
+    CancelEditTopic,
+    LeaveSpace(SpaceId),
+    StartDmWith(UserId),
+    CallUser(UserId),
+    PopoutDmChanged(String),
+    PopoutDmSubmit(UserId),
+    ToggleProfileStatusMenu,
+    ToggleProfileBioExpanded,
+    CopyText(String),
+    SaveAttachment(AttachmentRef),
+    AttachmentSaved(Result<String, String>),
+    FileDropped(PathBuf),
     SelectSpace(SpaceId),
     SelectChannel(ChannelId),
     OpenVoiceStage,
@@ -198,7 +260,6 @@ pub enum Message {
     ProfileStatusEmojiChanged(String),
     ProfileBannerColorChanged(String),
     ProfileAccentPrimaryChanged(String),
-    ProfileAccentSecondaryChanged(String),
     ProfilePresenceSelected(PresenceStatus),
     SpaceNicknameChanged(String),
     PickAvatarFile,
@@ -245,6 +306,43 @@ pub enum Message {
     ToggleStartOnBoot(bool),
     ToggleDesktopNotifications(bool),
     ToggleCustomSounds(bool),
+    ToggleReducedMotion(bool),
+    SettingsSearchChanged(String),
+    ClearSettingsSearch,
+    OpenSettingsSub(SettingsTab, usize),
+    SelectSettingsSub(usize),
+    DismissAccountCallout,
+    StartAccountEdit(AccountEditField),
+    AccountEditDraftChanged(String),
+    SaveAccountEdit,
+    CancelAccountEdit,
+    SelectProfileEditorTab(ProfileEditorTab),
+    ToggleProfileEditorServerMode,
+    SelectBannerPreset(String),
+    RefreshRunningApps,
+    RunningAppsLoaded(Vec<(String, String)>),
+    ToggleAddGameForm,
+    NewGameInputChanged(String),
+    AddRegisteredGame(String, String),
+    ToggleRegisteredGame(usize, bool),
+    RemoveRegisteredGame(usize),
+    ToggleActivityStatus(bool),
+    ToggleAddTagForm,
+    NewTagInputChanged(String),
+    AddFavouriteTagSubmit,
+    RemoveFavouriteTag(usize),
+    SetFavouriteGame(String),
+    ToggleAddWidgetGameForm,
+    NewWidgetGameInputChanged(String),
+    AddLikedOrWishlistGameSubmit,
+    RemoveLikedGame(usize),
+    RemoveWishlistGame(usize),
+    ToggleAddConnForm,
+    NewConnServiceChanged(String),
+    NewConnLabelChanged(String),
+    AddConnectionSubmit,
+    RemoveConnection(usize),
+    QuitApp,
     ToggleRevealRecoveryPhrase,
     CopyRecoveryPhrase,
     BackupPassphraseChanged(String),
@@ -277,7 +375,50 @@ pub struct ChudCordApp {
     pub screen_engine: Arc<ScreenShareEngine>,
     pub sound_player: SoundPlayer,
     pub desktop: Arc<DesktopBridge>,
-    pub remote_video_decoders: Arc<Mutex<HashMap<UserId, H264VideoDecoder>>>,
+
+    // Discord navigation state
+    pub nav_home: bool,
+    pub friends_tab: FriendsTab,
+    pub server_menu_open: bool,
+    pub collapse_text: bool,
+    pub collapse_voice: bool,
+    pub hovered_message: Option<MessageId>,
+    pub editing_topic: bool,
+    pub topic_draft: String,
+    pub live_presences: HashMap<UserId, PresenceStatus>,
+    pub popout_dm_draft: String,
+    pub profile_status_menu_open: bool,
+    pub profile_bio_expanded: bool,
+    pub contacts: Vec<Member>,
+    pub last_preview_frame_idx: u64,
+
+    // Smooth interruptible UI animations (zero idle CPU when settled)
+    pub anim_now: Instant,
+    pub tab_anim: Animation<f32>,
+    pub rail_pill_anim: Animation<f32>,
+    pub overlay_anim: Animation<bool>,
+    pub server_menu_anim: Animation<bool>,
+    pub member_list_anim: Animation<bool>,
+    pub toast_anim: Animation<bool>,
+    pub mic_meter_visual: f32,
+    pub settings_search: String,
+    pub settings_sub: usize,
+    pub editing_account_field: Option<AccountEditField>,
+    pub account_edit_draft: String,
+    pub account_callout_dismissed: bool,
+    pub profile_editor_tab: ProfileEditorTab,
+    pub profile_editor_server_mode: bool,
+    pub running_apps: Vec<(String, String)>,
+    pub detected_game: Option<String>,
+    pub adding_game_open: bool,
+    pub new_game_input: String,
+    pub adding_tag_open: bool,
+    pub new_tag_input: String,
+    pub adding_conn_open: bool,
+    pub new_conn_service: String,
+    pub new_conn_label: String,
+    pub adding_widget_game_open: bool,
+    pub new_widget_game_input: String,
 
     // Materialized Space/Channel/Message state
     pub spaces: Vec<Space>,
@@ -418,7 +559,7 @@ impl ChudCordApp {
                 EventPayload::MessagePosted {
                     message_id: MessageId::new(),
                     channel_id: text_ch,
-                    content: "Welcome to **ChudCord**! Zero self-hosted servers — pure Rust, `iced` GPU UI, **Iroh QUIC P2P**, live **Opus + RNNoise** voice chat, and **H.264** screen sharing.\n\n- Click **Invite** in the sidebar to share an encrypted `chudcord://invite/...` ticket\n- Click **Lounge** under Voice Channels to hop into live P2P voice & **Go Live** screen sharing\n- Press `Ctrl+K` for Quick Switcher, or open **Settings** to customize themes & your free Nitro-grade profile!".into(),
+                    content: "Welcome to **ChudCord**! Zero self-hosted servers — pure Rust, `iced` GPU UI, **Iroh QUIC P2P**, live **Opus + RNNoise** voice chat, and **60 FPS Tile-Delta SIMD** screen sharing.\n\n- Click the server name at the top-left -> **Invite People** to share an encrypted `chudcord://invite/...` ticket\n- Click **Lounge** under Voice Channels to hop into live P2P voice & **Go Live** screen sharing\n- Press `Ctrl+K` for Quick Switcher, or open **Settings** to customize themes & your free Nitro-grade profile!".into(),
                     reply_to: None,
                     attachments: vec![],
                 },
@@ -461,7 +602,58 @@ impl ChudCordApp {
             screen_engine: Arc::new(ScreenShareEngine::new()),
             sound_player: SoundPlayer::new(),
             desktop,
-            remote_video_decoders: Arc::new(Mutex::new(HashMap::new())),
+            nav_home: false,
+            friends_tab: FriendsTab::Online,
+            server_menu_open: false,
+            collapse_text: false,
+            collapse_voice: false,
+            hovered_message: None,
+            editing_topic: false,
+            topic_draft: String::new(),
+            live_presences: HashMap::new(),
+            popout_dm_draft: String::new(),
+            profile_status_menu_open: false,
+            profile_bio_expanded: false,
+            contacts: Vec::new(),
+            last_preview_frame_idx: u64::MAX,
+            anim_now: Instant::now(),
+            tab_anim: Animation::new(1.0)
+                .duration(Duration::from_millis(180))
+                .easing(Easing::EaseOutExpo),
+            rail_pill_anim: Animation::new(1.0)
+                .duration(Duration::from_millis(180))
+                .easing(Easing::EaseOutCubic),
+            overlay_anim: Animation::new(false)
+                .duration(Duration::from_millis(200))
+                .easing(Easing::EaseOutExpo),
+            server_menu_anim: Animation::new(false)
+                .duration(Duration::from_millis(160))
+                .easing(Easing::EaseOutCubic),
+            member_list_anim: Animation::new(config.general.show_member_list)
+                .duration(Duration::from_millis(220))
+                .easing(Easing::EaseOutExpo),
+            toast_anim: Animation::new(false)
+                .duration(Duration::from_millis(200))
+                .easing(Easing::EaseOutExpo),
+            mic_meter_visual: 0.0,
+            settings_search: String::new(),
+            settings_sub: 0,
+            editing_account_field: None,
+            account_edit_draft: String::new(),
+            account_callout_dismissed: false,
+            profile_editor_tab: ProfileEditorTab::Board,
+            profile_editor_server_mode: false,
+            running_apps: Vec::new(),
+            detected_game: None,
+            adding_game_open: false,
+            new_game_input: String::new(),
+            adding_tag_open: false,
+            new_tag_input: String::new(),
+            adding_conn_open: false,
+            new_conn_service: "GitHub".into(),
+            new_conn_label: String::new(),
+            adding_widget_game_open: false,
+            new_widget_game_input: String::new(),
             spaces,
             active_space_id: None,
             channels: Vec::new(),
@@ -532,8 +724,11 @@ impl ChudCordApp {
         };
 
         let mut init_tasks = vec![];
-        if let Some(first) = app.spaces.first().cloned() {
+        if let Some(first) = app.spaces.iter().find(|s| !s.is_dm).cloned() {
             init_tasks.push(app.select_space_internal(first.id));
+        } else {
+            app.nav_home = true;
+            app.contacts = app.db.list_known_contacts(app.identity.user_id()).unwrap_or_default();
         }
 
         let relay_only = config.network.relay_only_ip_privacy;
@@ -552,9 +747,50 @@ impl ChudCordApp {
 
     pub fn title(&self) -> String {
         match self.active_space() {
-            Some(sp) => format!("ChudCord — {}", sp.name),
-            None => "ChudCord".into(),
+            Some(sp) if sp.is_dm => format!("ChudCord | @{}", self.dm_title(sp)),
+            Some(sp) if !self.nav_home => match self.active_channel() {
+                Some(ch) => format!("ChudCord | #{} | {}", ch.name, sp.name),
+                None => format!("ChudCord | {}", sp.name),
+            },
+            _ => "ChudCord | Friends".into(),
         }
+    }
+
+    /// The *other* participant of a 1:1 DM Space.
+    pub fn dm_peer(&self, sp: &Space) -> Option<UserId> {
+        let me = self.identity.user_id();
+        if sp.owner_id == me {
+            sp.dm_peer_id
+        } else {
+            Some(sp.owner_id)
+        }
+    }
+
+    pub fn dm_title(&self, sp: &Space) -> String {
+        match self.dm_peer(sp) {
+            Some(uid) if self.profiles.contains_key(&uid) => self.display_name_for(uid),
+            _ => sp.name.trim_start_matches("DM • ").to_string(),
+        }
+    }
+
+    /// Effective live presence (self always reflects chosen status; peers via 5s P2P heartbeats).
+    pub fn presence_of(&self, uid: UserId) -> PresenceStatus {
+        if uid == self.identity.user_id() {
+            return if self.profile_draft.presence == PresenceStatus::Invisible {
+                PresenceStatus::Offline
+            } else {
+                self.profile_draft.presence
+            };
+        }
+        self.live_presences
+            .get(&uid)
+            .copied()
+            .unwrap_or(PresenceStatus::Offline)
+    }
+
+    /// True when the main canvas shows the Home → Friends page.
+    pub fn showing_friends(&self) -> bool {
+        self.nav_home && !self.active_space().map_or(false, |s| s.is_dm)
     }
 
     pub fn theme(&self) -> Theme {
@@ -617,21 +853,81 @@ impl ChudCordApp {
         }
     }
 
+    pub fn is_any_animating(&self) -> bool {
+        self.tab_anim.is_animating(self.anim_now)
+            || self.rail_pill_anim.is_animating(self.anim_now)
+            || self.overlay_anim.is_animating(self.anim_now)
+            || self.server_menu_anim.is_animating(self.anim_now)
+            || self.member_list_anim.is_animating(self.anim_now)
+            || self.toast_anim.is_animating(self.anim_now)
+    }
+
+    fn anim_duration(&self, ms: u64) -> Duration {
+        if self.config.general.reduced_motion {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(ms)
+        }
+    }
+
+    fn trigger_tab_transition(&mut self) {
+        self.anim_now = Instant::now();
+        self.tab_anim = Animation::new(0.0)
+            .duration(self.anim_duration(180))
+            .easing(Easing::EaseOutExpo)
+            .go(1.0, self.anim_now);
+    }
+
+    fn trigger_rail_pill(&mut self) {
+        self.anim_now = Instant::now();
+        self.rail_pill_anim = Animation::new(0.0)
+            .duration(self.anim_duration(180))
+            .easing(Easing::EaseOutCubic)
+            .go(1.0, self.anim_now);
+    }
+
+    fn set_overlay_open(&mut self, open: bool) {
+        self.anim_now = Instant::now();
+        self.overlay_anim = Animation::new(!open)
+            .duration(self.anim_duration(200))
+            .easing(Easing::EaseOutExpo)
+            .go(open, self.anim_now);
+    }
+
+    fn close_server_menu(&mut self) {
+        if self.server_menu_open {
+            self.server_menu_open = false;
+            self.anim_now = Instant::now();
+            self.server_menu_anim = Animation::new(true)
+                .duration(self.anim_duration(140))
+                .easing(Easing::EaseOutCubic)
+                .go(false, self.anim_now);
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             keyboard::listen().map(Message::KeyboardEvent),
-            // Media UI tick: ~20Hz when streaming/in voice/testing mic, ~2Hz otherwise (ultra-low idle CPU!).
-            time::every(if self.is_sharing_screen
-                || self.watching_broadcaster.is_some()
-                || self.active_voice_channel.is_some()
-                || self.mic_test_active
-            {
-                Duration::from_millis(45)
+            // Local Go-Live preview at 60Hz; voice meters at ~16Hz; idle at 2Hz.
+            // (Remote video is event-driven straight from the background decoder thread.)
+            time::every(if self.is_sharing_screen && self.watching_broadcaster.is_none() {
+                Duration::from_millis(16)
+            } else if self.active_voice_channel.is_some() || self.mic_test_active {
+                Duration::from_millis(60)
             } else {
                 Duration::from_millis(500)
             })
             .map(|_| Message::MediaTick),
+            window::events().map(|(_, ev)| match ev {
+                window::Event::FileDropped(path) => Message::FileDropped(path),
+                _ => Message::NoOp,
+            }),
         ];
+
+        // Subscribe to display vsync ONLY while an animation is in flight (0% idle CPU!).
+        if self.is_any_animating() {
+            subs.push(window::frames().map(Message::AnimationTick));
+        }
 
         // Desktop hotkeys & system tray events subscription.
         #[derive(Clone)]
@@ -690,6 +986,19 @@ impl ChudCordApp {
     fn reload_all(&mut self) -> Task<Message> {
         self.spaces = self.db.list_spaces().unwrap_or_default();
         self.profiles = self.db.list_profiles().unwrap_or_default();
+        self.contacts = self
+            .db
+            .list_known_contacts(self.identity.user_id())
+            .unwrap_or_default();
+        if let Some(ref sid) = self.active_space_id {
+            if !self.spaces.iter().any(|s| &s.id == sid) {
+                self.active_space_id = None;
+                self.channels.clear();
+                self.members.clear();
+                self.messages.clear();
+                self.active_channel_id = None;
+            }
+        }
         self.blob_cache_bytes = self.blobs.total_size_bytes().unwrap_or(0);
 
         let mut fetch_tasks = Vec::new();
@@ -816,6 +1125,14 @@ impl ChudCordApp {
 
     fn select_space_internal(&mut self, space_id: SpaceId) -> Task<Message> {
         self.unread_spaces.remove(&space_id);
+        self.nav_home = self
+            .spaces
+            .iter()
+            .find(|s| s.id == space_id)
+            .map_or(false, |s| s.is_dm);
+        self.server_menu_open = false;
+        self.editing_topic = false;
+        self.hovered_message = None;
         self.active_space_id = Some(space_id);
         self.active_channel_id = None;
         self.replying_to = None;
@@ -886,12 +1203,130 @@ impl ChudCordApp {
             stream_title: self.my_stream_title.clone(),
             peer_hint: net.local_peer_hint(),
         };
+        net.set_local_voice_state(Some(state.clone()));
         Task::perform(
             async move {
                 net.broadcast_voice_presence(state).await;
             },
             |_| Message::NoOp,
         )
+    }
+
+    /// Open (or create on the fly) a 1:1 E2EE DM with any known user — no friend codes needed.
+    /// Sends a 1-way `DmHandshake` so the recipient derives the same X25519 key automatically.
+    fn open_dm_with(&mut self, uid: UserId, initial_message: Option<String>) -> Task<Message> {
+        let me = self.identity.user_id();
+        if uid == me {
+            self.toast = Some("That's you!".into());
+            return Task::none();
+        }
+        let dm_space_id = SpaceId::for_dm(me, uid);
+        let dm_ch = ChannelId(format!("dm-ch:{}", dm_space_id.0));
+        let mut tasks = Vec::new();
+
+        let exists = self.spaces.iter().any(|s| s.id == dm_space_id)
+            && self.db.get_latest_space_key(&dm_space_id).ok().flatten().is_some();
+        if !exists {
+            let member = self
+                .members
+                .iter()
+                .find(|m| m.user_id == uid)
+                .cloned()
+                .or_else(|| self.contacts.iter().find(|m| m.user_id == uid).cloned());
+            let Some(peer_x) = member.as_ref().and_then(|m| m.x25519_public) else {
+                self.toast = Some(
+                    "This user hasn't shared an encryption key yet — wait for them to sync, then try again"
+                        .into(),
+                );
+                return Task::none();
+            };
+            let hint = self
+                .net
+                .as_ref()
+                .and_then(|n| n.peer_hint_for_user(uid))
+                .or_else(|| {
+                    self.voice_participants
+                        .get(&uid)
+                        .map(|vp| vp.peer_hint.clone())
+                })
+                .or_else(|| {
+                    member.as_ref().and_then(|m| m.endpoint_hint.as_deref()).map(|raw| {
+                        serde_json::from_str::<PeerHint>(raw).unwrap_or(PeerHint {
+                            endpoint_id: raw.to_string(),
+                            relay_url: None,
+                            direct_addrs: vec![],
+                        })
+                    })
+                });
+            let dm_key = derive_dm_key(&self.identity.x25519_secret, &peer_x);
+            let _ = self.db.save_space_key(&dm_space_id, &dm_key);
+            if let Some(ref h) = hint {
+                let _ = self.db.upsert_peer_hint(&dm_space_id, h);
+            }
+            if let Some(ref net) = self.net {
+                let _ = self.db.upsert_peer_hint(&dm_space_id, &net.local_peer_hint());
+            }
+            let peer_name = self.display_name_for(uid);
+            tasks.push(self.emit_and_broadcast(
+                dm_space_id.clone(),
+                EventPayload::SpaceCreated {
+                    name: format!("DM • {peer_name}"),
+                    description: "End-to-end encrypted 1:1 P2P chat".into(),
+                    is_dm: true,
+                    dm_peer_id: Some(uid),
+                    default_text_channel_id: dm_ch.clone(),
+                    default_voice_channel_id: Some(ChannelId(format!("dm-vc:{}", dm_space_id.0))),
+                },
+            ));
+            tasks.push(self.emit_and_broadcast(
+                dm_space_id.clone(),
+                EventPayload::MemberJoined {
+                    user_id: uid,
+                    role: Role::Member,
+                    x25519_public: peer_x,
+                    endpoint_hint: hint.as_ref().and_then(|h| serde_json::to_string(h).ok()),
+                },
+            ));
+            tasks.push(self.emit_and_broadcast(
+                dm_space_id.clone(),
+                EventPayload::ProfileUpdated {
+                    profile: self.profile_draft.clone(),
+                },
+            ));
+            if let (Some(net), Some(h)) = (self.net.clone(), hint) {
+                let profile = self.profile_draft.clone();
+                let sid = dm_space_id.clone();
+                tasks.push(Task::perform(
+                    async move {
+                        net.send_dm_handshake(sid.clone(), profile, h.clone()).await;
+                        let _ = net.sync_space_with_peer(&sid, &h).await;
+                    },
+                    |_| Message::NoOp,
+                ));
+            }
+        }
+        tasks.push(self.select_space_internal(dm_space_id.clone()));
+        self.screen = ActiveScreen::Chat;
+        if let Some(content) = initial_message {
+            let ch = self
+                .channels
+                .iter()
+                .find(|c| c.kind == ChannelKind::Text)
+                .map(|c| c.id.clone())
+                .unwrap_or(dm_ch);
+            tasks.push(self.emit_and_broadcast(
+                dm_space_id,
+                EventPayload::MessagePosted {
+                    message_id: MessageId::new(),
+                    channel_id: ch,
+                    content,
+                    reply_to: None,
+                    attachments: vec![],
+                },
+            ));
+        }
+        tasks.push(snap_chat());
+        Task::batch(tasks)
     }
 
     fn save_config(&mut self) {
@@ -909,11 +1344,35 @@ impl ChudCordApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let had_toast = self.toast.is_some();
+        let task = self.update_inner(message);
+        if !had_toast && self.toast.is_some() {
+            self.anim_now = Instant::now();
+            self.toast_anim = Animation::new(false)
+                .duration(self.anim_duration(200))
+                .easing(Easing::EaseOutExpo)
+                .go(true, self.anim_now);
+        }
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NoOp => Task::none(),
+            Message::AnimationTick(now) => {
+                self.anim_now = now;
+                Task::none()
+            }
             Message::NetReady(Ok(node)) => {
                 self.net_status = format!("P2P Ready • {}", &node.endpoint_id_string()[..8]);
                 self.is_online = true;
+                node.attach_voice_engine(self.voice_engine.clone());
+                node.set_local_presence(self.profile_draft.presence);
+                // Make sure every Space we belong to advertises our *full* route (relay + direct IPs).
+                let hint = node.local_peer_hint();
+                for sp in &self.spaces {
+                    let _ = self.db.upsert_peer_hint(&sp.id, &hint);
+                }
                 self.net = Some(node);
                 self.reload_all()
             }
@@ -958,7 +1417,36 @@ impl ChudCordApp {
                         }
                     }
                     let _ = new_events;
+                    let in_active = self.active_space_id.as_ref() == Some(&space_id);
+                    let reload = self.reload_all();
+                    if in_active {
+                        return Task::batch([reload, snap_chat()]);
+                    }
+                    reload
+                }
+                NetEvent::DmHandshakeReceived {
+                    dm_space_id,
+                    peer_user_id,
+                    peer_name,
+                } => {
+                    if self.active_space_id.as_ref() != Some(&dm_space_id) {
+                        self.unread_spaces.insert(dm_space_id);
+                    }
+                    self.live_presences
+                        .entry(peer_user_id)
+                        .or_insert(PresenceStatus::Online);
+                    self.play_cue(SoundCue::Message);
+                    self.toast = Some(format!("{peer_name} started a Direct Message with you"));
                     self.reload_all()
+                }
+                NetEvent::PeerPresenceUpdated { user_id, presence } => {
+                    if presence == PresenceStatus::Offline {
+                        self.live_presences.remove(&user_id);
+                        self.speaking_peers.remove(&user_id);
+                    } else {
+                        self.live_presences.insert(user_id, presence);
+                    }
+                    Task::none()
                 }
                 NetEvent::BlobFetched { hash } => {
                     self.fetching_blobs.remove(&hash);
@@ -1007,38 +1495,19 @@ impl ChudCordApp {
                     }
                     Task::none()
                 }
-                NetEvent::VoicePacketReceived(pkt) => {
-                    if self
-                        .active_voice_channel
-                        .as_ref()
-                        .map_or(false, |c| c.0 == pkt.channel_id)
-                    {
-                        self.voice_engine.push_remote_voice(&pkt);
-                    }
+                NetEvent::VoicePacketReceived(_pkt) => {
+                    // Audio already went straight QUIC -> WASAPI mixer inside NetNode (attach_voice_engine).
                     Task::none()
                 }
-                NetEvent::VideoPacketReceived { packet, hop_count } => {
-                    if self.watching_broadcaster == Some(packet.broadcaster) {
+                NetEvent::DecodedVideoFrameReady { frame, hop_count } => {
+                    if self.watching_broadcaster == Some(frame.broadcaster) {
                         self.watching_hop_count = hop_count;
-                        if let Ok(mut map) = self.remote_video_decoders.lock() {
-                            let dec = map
-                                .entry(packet.broadcaster)
-                                .or_insert_with(H264VideoDecoder::new);
-                            if let Some(frame) = dec.decode_packet(&packet) {
-                                let handle = image::Handle::from_rgba(
-                                    frame.width,
-                                    frame.height,
-                                    frame.rgba.clone(),
-                                );
-                                self.active_video_frame = Some((handle, frame));
-                            }
-                        }
-                    }
-                    Task::none()
-                }
-                NetEvent::StreamAudioReceived(pkt) => {
-                    if self.watching_broadcaster == Some(pkt.broadcaster) {
-                        self.voice_engine.push_stream_audio(&pkt.opus_payload);
+                        let handle = image::Handle::from_rgba(
+                            frame.width,
+                            frame.height,
+                            (*frame.rgba).clone(),
+                        );
+                        self.active_video_frame = Some((handle, frame));
                     }
                     Task::none()
                 }
@@ -1087,18 +1556,23 @@ impl ChudCordApp {
 
                 // Poll live VoiceEngine speaking state and dB meter.
                 self.mic_db = self.voice_engine.current_mic_db();
+                let target_meter = ((self.mic_db + 75.0) / 75.0).clamp(0.0, 1.0);
+                self.mic_meter_visual += (target_meter - self.mic_meter_visual) * 0.35;
                 self.self_speaking = self.voice_engine.is_self_speaking();
                 self.speaking_peers = self.voice_engine.speaking_peers().into_iter().collect();
 
                 // Update local preview texture when broadcasting our own screen share (and not watching someone else).
                 if self.is_sharing_screen && self.watching_broadcaster.is_none() {
                     if let Some(frame) = self.screen_engine.latest_local_preview() {
-                        let handle = image::Handle::from_rgba(
-                            frame.width,
-                            frame.height,
-                            frame.rgba.clone(),
-                        );
-                        self.active_video_frame = Some((handle, frame));
+                        if frame.frame_index != self.last_preview_frame_idx {
+                            self.last_preview_frame_idx = frame.frame_index;
+                            let handle = image::Handle::from_rgba(
+                                frame.width,
+                                frame.height,
+                                (*frame.rgba).clone(),
+                            );
+                            self.active_video_frame = Some((handle, frame));
+                        }
                     }
                 }
                 Task::none()
@@ -1107,14 +1581,18 @@ impl ChudCordApp {
                 if let keyboard::Event::KeyPressed { key, modifiers, .. } = ev {
                     match key {
                         keyboard::Key::Named(keyboard::key::Named::Escape) => {
-                            if self.stream_fullscreen {
+                            if self.server_menu_open {
+                                self.close_server_menu();
+                            } else if self.editing_topic {
+                                self.editing_topic = false;
+                            } else if self.stream_fullscreen {
                                 self.stream_fullscreen = false;
                             } else if self.emoji_picker_target.is_some() {
                                 self.emoji_picker_target = None;
                             } else if self.overlay.is_some() {
-                                self.overlay = None;
+                                return self.update(Message::CloseOverlay);
                             } else if matches!(self.screen, ActiveScreen::Settings(_)) {
-                                self.screen = ActiveScreen::Chat;
+                                return self.update(Message::CloseSettings);
                             }
                         }
                         keyboard::Key::Character(ref c)
@@ -1122,6 +1600,16 @@ impl ChudCordApp {
                         {
                             self.quick_switcher_query.clear();
                             self.overlay = Some(ActiveOverlay::QuickSwitcher);
+                            self.set_overlay_open(true);
+                        }
+                        keyboard::Key::Character(ref c)
+                            if modifiers.control() && c.as_ref() == "," =>
+                        {
+                            if matches!(self.screen, ActiveScreen::Settings(_)) {
+                                return self.update(Message::CloseSettings);
+                            } else {
+                                return self.update(Message::OpenSettings(SettingsTab::Account));
+                            }
                         }
                         _ => {}
                     }
@@ -1129,6 +1617,7 @@ impl ChudCordApp {
                 Task::none()
             }
             Message::TriggerManualSync => {
+                self.close_server_menu();
                 if let Some(net) = self.net.clone() {
                     self.toast = Some("Syncing Spaces with peers...".into());
                     return Task::perform(
@@ -1143,7 +1632,240 @@ impl ChudCordApp {
             Message::SelectSpace(id) => {
                 self.screen = ActiveScreen::Chat;
                 self.overlay = None;
-                self.select_space_internal(id)
+                self.close_server_menu();
+                self.trigger_tab_transition();
+                self.trigger_rail_pill();
+                let t = self.select_space_internal(id);
+                Task::batch([t, snap_chat()])
+            }
+            Message::OpenHome => {
+                let was_home = self.nav_home;
+                self.nav_home = true;
+                self.close_server_menu();
+                self.editing_topic = false;
+                self.overlay = None;
+                self.screen = ActiveScreen::Chat;
+                self.active_space_id = None;
+                self.active_channel_id = None;
+                self.channels.clear();
+                self.members.clear();
+                self.messages.clear();
+                self.search_query.clear();
+                self.search_results.clear();
+                self.trigger_tab_transition();
+                if !was_home {
+                    self.trigger_rail_pill();
+                }
+                self.reload_all()
+            }
+            Message::SelectFriendsTab(tab) => {
+                let was_home = self.nav_home;
+                self.nav_home = true;
+                self.active_space_id = None;
+                self.screen = ActiveScreen::Chat;
+                self.friends_tab = tab;
+                self.trigger_tab_transition();
+                if !was_home {
+                    self.trigger_rail_pill();
+                }
+                Task::none()
+            }
+            Message::ToggleServerMenu => {
+                self.server_menu_open = !self.server_menu_open;
+                self.anim_now = Instant::now();
+                self.server_menu_anim = Animation::new(!self.server_menu_open)
+                    .duration(self.anim_duration(160))
+                    .easing(Easing::EaseOutCubic)
+                    .go(self.server_menu_open, self.anim_now);
+                Task::none()
+            }
+            Message::ToggleCollapseText => {
+                self.collapse_text = !self.collapse_text;
+                Task::none()
+            }
+            Message::ToggleCollapseVoice => {
+                self.collapse_voice = !self.collapse_voice;
+                Task::none()
+            }
+            Message::HoverMessage(id) => {
+                self.hovered_message = id;
+                Task::none()
+            }
+            Message::UnhoverMessage(id) => {
+                if self.hovered_message.as_ref() == Some(&id) {
+                    self.hovered_message = None;
+                }
+                Task::none()
+            }
+            Message::OpenNewChannel(kind) => {
+                self.new_channel_kind = kind;
+                self.show_new_channel_form = true;
+                self.close_server_menu();
+                Task::none()
+            }
+            Message::StartEditTopic => {
+                self.topic_draft = self
+                    .active_channel()
+                    .map(|c| c.topic.clone())
+                    .unwrap_or_default();
+                self.editing_topic = true;
+                Task::none()
+            }
+            Message::TopicDraftChanged(s) => {
+                self.topic_draft = s;
+                Task::none()
+            }
+            Message::CancelEditTopic => {
+                self.editing_topic = false;
+                Task::none()
+            }
+            Message::SaveTopic => {
+                self.editing_topic = false;
+                let (Some(sid), Some(ch)) = (self.active_space_id.clone(), self.active_channel().cloned())
+                else {
+                    return Task::none();
+                };
+                let is_dm = self.active_space().map_or(false, |s| s.is_dm);
+                if !is_dm && !self.my_role_in_active_space().can_manage_channels() {
+                    self.toast = Some("Only Owner/Admin can change the channel topic".into());
+                    return Task::none();
+                }
+                let topic = self.topic_draft.trim().to_string();
+                if topic == ch.topic {
+                    return Task::none();
+                }
+                self.emit_and_broadcast(
+                    sid,
+                    EventPayload::ChannelUpdated {
+                        channel_id: ch.id,
+                        name: ch.name,
+                        topic,
+                    },
+                )
+            }
+            Message::LeaveSpace(sid) => {
+                self.close_server_menu();
+                self.overlay = None;
+                let mut tasks = Vec::new();
+                if self.active_voice_space.as_ref() == Some(&sid) {
+                    tasks.push(self.update(Message::LeaveVoiceChannel));
+                }
+                let was_dm = self.spaces.iter().find(|s| s.id == sid).map_or(false, |s| s.is_dm);
+                if let Err(e) = self.db.delete_space_local(&sid) {
+                    self.toast = Some(format!("Could not leave: {e}"));
+                    return Task::batch(tasks);
+                }
+                self.unread_spaces.remove(&sid);
+                self.spaces = self.db.list_spaces().unwrap_or_default();
+                if self.active_space_id.as_ref() == Some(&sid) {
+                    self.active_space_id = None;
+                    self.active_channel_id = None;
+                    self.channels.clear();
+                    self.members.clear();
+                    self.messages.clear();
+                }
+                self.toast = Some(if was_dm {
+                    "Conversation closed".into()
+                } else {
+                    "You left the server".into()
+                });
+                let next = if was_dm {
+                    None
+                } else {
+                    self.spaces.iter().find(|s| !s.is_dm).map(|s| s.id.clone())
+                };
+                match next {
+                    Some(n) => tasks.push(self.select_space_internal(n)),
+                    None => tasks.push(self.update(Message::OpenHome)),
+                }
+                Task::batch(tasks)
+            }
+            Message::StartDmWith(uid) => {
+                self.overlay = None;
+                self.open_dm_with(uid, None)
+            }
+            Message::CallUser(uid) => {
+                self.overlay = None;
+                let t = self.open_dm_with(uid, None);
+                let dm_space_id = SpaceId::for_dm(self.identity.user_id(), uid);
+                if self.active_space_id.as_ref() == Some(&dm_space_id) {
+                    let vc = self
+                        .channels
+                        .iter()
+                        .find(|c| c.kind == ChannelKind::Voice)
+                        .map(|c| c.id.clone())
+                        .unwrap_or_else(|| ChannelId(format!("dm-vc:{}", dm_space_id.0)));
+                    let j = self.update(Message::JoinVoiceChannel(vc));
+                    return Task::batch([t, j]);
+                }
+                t
+            }
+            Message::PopoutDmChanged(s) => {
+                self.popout_dm_draft = s;
+                Task::none()
+            }
+            Message::PopoutDmSubmit(uid) => {
+                let text = self.popout_dm_draft.trim().to_string();
+                if text.is_empty() {
+                    return Task::none();
+                }
+                self.popout_dm_draft.clear();
+                self.overlay = None;
+                self.open_dm_with(uid, Some(text))
+            }
+            Message::ToggleProfileStatusMenu => {
+                self.profile_status_menu_open = !self.profile_status_menu_open;
+                Task::none()
+            }
+            Message::ToggleProfileBioExpanded => {
+                self.profile_bio_expanded = !self.profile_bio_expanded;
+                Task::none()
+            }
+            Message::CopyText(s) => {
+                self.toast = Some("Copied to clipboard".into());
+                clipboard::write(s)
+            }
+            Message::SaveAttachment(att) => {
+                if let Ok(bytes) = self.blobs.get_bytes(&att.hash) {
+                    let name = att.filename.clone();
+                    return Task::perform(
+                        async move {
+                            let Some(path) = rfd::AsyncFileDialog::new()
+                                .set_file_name(&name)
+                                .save_file()
+                                .await
+                            else {
+                                return Err("cancelled".to_string());
+                            };
+                            let p = path.path().to_path_buf();
+                            tokio::task::spawn_blocking(move || {
+                                std::fs::write(&p, &bytes).map(|_| p.display().to_string())
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())
+                        },
+                        Message::AttachmentSaved,
+                    );
+                }
+                self.update(Message::FetchAttachmentBlob(att.hash))
+            }
+            Message::AttachmentSaved(Ok(path)) => {
+                self.toast = Some(format!("Saved to {path}"));
+                Task::none()
+            }
+            Message::AttachmentSaved(Err(e)) => {
+                if e != "cancelled" {
+                    self.toast = Some(format!("Save failed: {e}"));
+                }
+                Task::none()
+            }
+            Message::FileDropped(path) => {
+                if self.active_channel_id.is_some() && self.screen == ActiveScreen::Chat && !self.showing_friends() {
+                    self.update(Message::AttachmentPicked(Some(path)))
+                } else {
+                    Task::none()
+                }
             }
             Message::SelectChannel(id) => {
                 self.screen = ActiveScreen::Chat;
@@ -1152,24 +1874,334 @@ impl ChudCordApp {
                 self.replying_to = None;
                 self.editing_message_id = None;
                 self.emoji_picker_target = None;
-                self.reload_all()
+                self.editing_topic = false;
+                self.hovered_message = None;
+                self.trigger_tab_transition();
+                let r = self.reload_all();
+                Task::batch([r, snap_chat()])
             }
             Message::OpenVoiceStage => {
                 if self.active_voice_channel.is_some() {
                     self.screen = ActiveScreen::VoiceStage;
+                    self.trigger_tab_transition();
                 }
                 Task::none()
             }
             Message::ToggleMemberList => {
                 self.config.general.show_member_list = !self.config.general.show_member_list;
+                let show = self.config.general.show_member_list;
+                self.anim_now = Instant::now();
+                self.member_list_anim = Animation::new(!show)
+                    .duration(self.anim_duration(220))
+                    .easing(Easing::EaseOutExpo)
+                    .go(show, self.anim_now);
                 self.save_config();
                 Task::none()
             }
             Message::OpenSettings(tab) => {
+                let was_settings = matches!(self.screen, ActiveScreen::Settings(_));
                 self.screen = ActiveScreen::Settings(tab);
+                self.settings_sub = 0;
+                self.editing_account_field = None;
                 self.overlay = None;
+                self.profile_status_menu_open = false;
+                self.profile_bio_expanded = false;
+                self.close_server_menu();
                 self.blob_cache_bytes = self.blobs.total_size_bytes().unwrap_or(0);
+                if !was_settings {
+                    self.set_overlay_open(true);
+                }
+                self.trigger_tab_transition();
+                if tab == SettingsTab::RegisteredGames {
+                    return self.update(Message::RefreshRunningApps);
+                }
                 Task::none()
+            }
+            Message::OpenSettingsSub(tab, sub) => {
+                let t = self.update(Message::OpenSettings(tab));
+                self.settings_sub = sub;
+                t
+            }
+            Message::SelectSettingsSub(sub) => {
+                self.settings_sub = sub;
+                self.trigger_tab_transition();
+                Task::none()
+            }
+            Message::DismissAccountCallout => {
+                self.account_callout_dismissed = true;
+                Task::none()
+            }
+            Message::StartAccountEdit(field) => {
+                self.account_edit_draft = match field {
+                    AccountEditField::DisplayName => self.profile_draft.display_name.clone(),
+                    AccountEditField::Handle => self.profile_draft.handle.clone(),
+                    AccountEditField::Pronouns => self.profile_draft.pronouns.clone(),
+                };
+                self.editing_account_field = Some(field);
+                Task::none()
+            }
+            Message::AccountEditDraftChanged(s) => {
+                self.account_edit_draft = s;
+                Task::none()
+            }
+            Message::SaveAccountEdit => {
+                if let Some(field) = self.editing_account_field.take() {
+                    let val = self.account_edit_draft.trim().to_string();
+                    match field {
+                        AccountEditField::DisplayName if !val.is_empty() => {
+                            self.profile_draft.display_name = val;
+                        }
+                        AccountEditField::Handle if !val.is_empty() => {
+                            self.profile_draft.handle = val;
+                        }
+                        AccountEditField::Pronouns => {
+                            self.profile_draft.pronouns = val;
+                        }
+                        _ => {}
+                    }
+                    return self.update(Message::SaveProfile);
+                }
+                Task::none()
+            }
+            Message::CancelAccountEdit => {
+                self.editing_account_field = None;
+                Task::none()
+            }
+            Message::SelectProfileEditorTab(tab) => {
+                self.profile_editor_tab = tab;
+                self.trigger_tab_transition();
+                Task::none()
+            }
+            Message::ToggleProfileEditorServerMode => {
+                self.profile_editor_server_mode = !self.profile_editor_server_mode;
+                Task::none()
+            }
+            Message::SelectBannerPreset(hex) => {
+                self.profile_draft.banner_color = hex;
+                Task::none()
+            }
+            Message::RefreshRunningApps => Task::perform(
+                async {
+                    tokio::task::spawn_blocking(ScreenShareEngine::list_running_apps)
+                        .await
+                        .unwrap_or_default()
+                },
+                Message::RunningAppsLoaded,
+            ),
+            Message::RunningAppsLoaded(apps) => {
+                let mut found: Option<String> = None;
+                let mut changed = false;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                for g in &mut self.config.registered_games {
+                    if !g.enabled {
+                        continue;
+                    }
+                    let needle = g.process_name.to_ascii_lowercase();
+                    let name_needle = g.name.to_ascii_lowercase();
+                    if apps.iter().any(|(app, title)| {
+                        let al = app.to_ascii_lowercase();
+                        let tl = title.to_ascii_lowercase();
+                        (!needle.is_empty() && (al.contains(&needle) || tl.contains(&needle)))
+                            || (!name_needle.is_empty()
+                                && (al.contains(&name_needle) || tl.contains(&name_needle)))
+                    }) {
+                        g.last_played_ms = now_ms;
+                        changed = true;
+                        if found.is_none() {
+                            found = Some(g.name.clone());
+                        }
+                    }
+                }
+                self.running_apps = apps;
+                self.detected_game = found;
+                if changed {
+                    self.save_config();
+                }
+                Task::none()
+            }
+            Message::ToggleAddGameForm => {
+                self.adding_game_open = !self.adding_game_open;
+                if self.adding_game_open {
+                    return self.update(Message::RefreshRunningApps);
+                }
+                Task::none()
+            }
+            Message::NewGameInputChanged(s) => {
+                self.new_game_input = s;
+                Task::none()
+            }
+            Message::AddRegisteredGame(name, proc_name) => {
+                let trimmed = name.trim().to_string();
+                if trimmed.is_empty() {
+                    return Task::none();
+                }
+                if !self
+                    .config
+                    .registered_games
+                    .iter()
+                    .any(|g| g.name.eq_ignore_ascii_case(&trimmed))
+                {
+                    self.config.registered_games.insert(
+                        0,
+                        RegisteredGame {
+                            name: trimmed.clone(),
+                            process_name: if proc_name.trim().is_empty() {
+                                trimmed.clone()
+                            } else {
+                                proc_name.trim().to_string()
+                            },
+                            enabled: true,
+                            last_played_ms: chrono::Utc::now().timestamp_millis(),
+                            verified: true,
+                        },
+                    );
+                    self.save_config();
+                    self.toast = Some(format!("Added '{trimmed}' to Registered Games"));
+                }
+                self.new_game_input.clear();
+                self.adding_game_open = false;
+                self.update(Message::RefreshRunningApps)
+            }
+            Message::ToggleRegisteredGame(idx, enabled) => {
+                if let Some(g) = self.config.registered_games.get_mut(idx) {
+                    g.enabled = enabled;
+                    self.save_config();
+                }
+                Task::none()
+            }
+            Message::RemoveRegisteredGame(idx) => {
+                if idx < self.config.registered_games.len() {
+                    self.config.registered_games.remove(idx);
+                    self.save_config();
+                }
+                Task::none()
+            }
+            Message::ToggleActivityStatus(enabled) => {
+                self.config.profile_widgets.show_activity_status = enabled;
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleAddTagForm => {
+                self.adding_tag_open = !self.adding_tag_open;
+                Task::none()
+            }
+            Message::NewTagInputChanged(s) => {
+                self.new_tag_input = s;
+                Task::none()
+            }
+            Message::AddFavouriteTagSubmit => {
+                let tag = self.new_tag_input.trim().to_string();
+                if !tag.is_empty()
+                    && !self
+                        .config
+                        .profile_widgets
+                        .favourite_tags
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&tag))
+                {
+                    self.config.profile_widgets.favourite_tags.push(tag);
+                    self.save_config();
+                }
+                self.new_tag_input.clear();
+                self.adding_tag_open = false;
+                Task::none()
+            }
+            Message::RemoveFavouriteTag(idx) => {
+                if idx < self.config.profile_widgets.favourite_tags.len() {
+                    self.config.profile_widgets.favourite_tags.remove(idx);
+                    self.save_config();
+                }
+                Task::none()
+            }
+            Message::SetFavouriteGame(name) => {
+                let trimmed = name.trim().to_string();
+                self.config.profile_widgets.favourite_game = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleAddWidgetGameForm => {
+                self.adding_widget_game_open = !self.adding_widget_game_open;
+                Task::none()
+            }
+            Message::NewWidgetGameInputChanged(s) => {
+                self.new_widget_game_input = s;
+                Task::none()
+            }
+            Message::AddLikedOrWishlistGameSubmit => {
+                let name = self.new_widget_game_input.trim().to_string();
+                if !name.is_empty() {
+                    let target = match self.profile_editor_tab {
+                        ProfileEditorTab::Wishlist => &mut self.config.profile_widgets.wishlist_games,
+                        _ => &mut self.config.profile_widgets.liked_games,
+                    };
+                    if target.len() < 20 && !target.iter().any(|g| g.eq_ignore_ascii_case(&name)) {
+                        target.push(name);
+                        self.save_config();
+                    }
+                }
+                self.new_widget_game_input.clear();
+                self.adding_widget_game_open = false;
+                Task::none()
+            }
+            Message::RemoveLikedGame(idx) => {
+                if idx < self.config.profile_widgets.liked_games.len() {
+                    self.config.profile_widgets.liked_games.remove(idx);
+                    self.save_config();
+                }
+                Task::none()
+            }
+            Message::RemoveWishlistGame(idx) => {
+                if idx < self.config.profile_widgets.wishlist_games.len() {
+                    self.config.profile_widgets.wishlist_games.remove(idx);
+                    self.save_config();
+                }
+                Task::none()
+            }
+            Message::ToggleAddConnForm => {
+                self.adding_conn_open = !self.adding_conn_open;
+                Task::none()
+            }
+            Message::NewConnServiceChanged(s) => {
+                self.new_conn_service = s;
+                Task::none()
+            }
+            Message::NewConnLabelChanged(s) => {
+                self.new_conn_label = s;
+                Task::none()
+            }
+            Message::AddConnectionSubmit => {
+                let label = self.new_conn_label.trim().to_string();
+                let service = self.new_conn_service.trim().to_string();
+                if !label.is_empty() {
+                    self.config.profile_widgets.connections.push(ProfileConnection {
+                        service: if service.is_empty() {
+                            "Link".into()
+                        } else {
+                            service
+                        },
+                        label,
+                    });
+                    self.save_config();
+                }
+                self.new_conn_label.clear();
+                self.adding_conn_open = false;
+                Task::none()
+            }
+            Message::RemoveConnection(idx) => {
+                if idx < self.config.profile_widgets.connections.len() {
+                    self.config.profile_widgets.connections.remove(idx);
+                    self.save_config();
+                }
+                Task::none()
+            }
+            Message::QuitApp => {
+                self.voice_engine.stop();
+                self.screen_engine.stop();
+                iced::exit()
             }
             Message::CloseSettings => {
                 if self.mic_test_active && self.active_voice_channel.is_none() {
@@ -1177,16 +2209,27 @@ impl ChudCordApp {
                     self.voice_engine.set_mic_test_enabled(false);
                     self.voice_engine.stop();
                 }
+                self.settings_search.clear();
+                self.anim_now = Instant::now();
+                self.overlay_anim.go_mut(false, self.anim_now);
                 self.screen = ActiveScreen::Chat;
                 Task::none()
             }
             Message::OpenOverlay(ov) => {
+                self.close_server_menu();
                 self.emoji_picker_target = None;
+                self.profile_status_menu_open = false;
+                self.profile_bio_expanded = false;
                 self.overlay = Some(ov);
+                self.set_overlay_open(true);
                 Task::none()
             }
             Message::CloseOverlay => {
                 self.overlay = None;
+                self.profile_status_menu_open = false;
+                self.profile_bio_expanded = false;
+                self.anim_now = Instant::now();
+                self.overlay_anim.go_mut(false, self.anim_now);
                 Task::none()
             }
             Message::ToggleNewChannelForm => {
@@ -1269,7 +2312,10 @@ impl ChudCordApp {
                     for hint in &ticket.bootstrap_peers {
                         let _ = self.db.upsert_peer_hint(&ticket.space_id, hint);
                     }
-                    let my_hint = self.net.as_ref().map(|n| n.endpoint_id_string());
+                    let my_hint = self
+                        .net
+                        .as_ref()
+                        .and_then(|n| serde_json::to_string(&n.local_peer_hint()).ok());
                     let t1 = self.emit_and_broadcast(
                         ticket.space_id.clone(),
                         EventPayload::MemberJoined {
@@ -1313,6 +2359,7 @@ impl ChudCordApp {
                 }
             },
             Message::CopyActiveInvite => {
+                self.close_server_menu();
                 let Some(space) = self.active_space().cloned() else {
                     return Task::none();
                 };
@@ -1337,6 +2384,7 @@ impl ChudCordApp {
                     space_name: space.name,
                     space_key,
                     inviter_user_id: self.identity.user_id(),
+                    vanity_slug: space.vanity_slug,
                     bootstrap_peers: peers,
                 };
                 match ticket.encode() {
@@ -1382,7 +2430,7 @@ impl ChudCordApp {
                             user_id: friend.user_id,
                             role: Role::Member,
                             x25519_public: friend.x25519_public,
-                            endpoint_hint: Some(friend.peer_hint.endpoint_id.clone()),
+                            endpoint_hint: serde_json::to_string(&friend.peer_hint).ok(),
                         },
                     );
                     self.friend_ticket_input.clear();
@@ -1662,7 +2710,7 @@ impl ChudCordApp {
                 let attachments = std::mem::take(&mut self.pending_attachments);
                 self.composer_text.clear();
                 self.emoji_picker_target = None;
-                self.emit_and_broadcast(
+                let t = self.emit_and_broadcast(
                     space_id,
                     EventPayload::MessagePosted {
                         message_id: MessageId::new(),
@@ -1671,7 +2719,8 @@ impl ChudCordApp {
                         reply_to,
                         attachments,
                     },
-                )
+                );
+                Task::batch([t, snap_chat()])
             }
             Message::StartReply(id) => {
                 self.replying_to = Some(id);
@@ -1864,6 +2913,7 @@ impl ChudCordApp {
                         stream_title: None,
                         peer_hint: net.local_peer_hint(),
                     };
+                    net.set_local_voice_state(Some(state.clone()));
                     return Task::perform(
                         async move {
                             net.broadcast_voice_presence(state).await;
@@ -1958,6 +3008,7 @@ impl ChudCordApp {
             // Screen Share "Go Live"
             Message::OpenSharePicker => {
                 self.overlay = Some(ActiveOverlay::SharePicker(SharePickerTab::Screens));
+                self.set_overlay_open(true);
                 Task::perform(
                     async {
                         tokio::task::spawn_blocking(ScreenShareEngine::list_sources_with_thumbnails)
@@ -2172,12 +3223,14 @@ impl ChudCordApp {
                 self.profile_draft.accent_primary = s;
                 Task::none()
             }
-            Message::ProfileAccentSecondaryChanged(s) => {
-                self.profile_draft.accent_secondary = s;
-                Task::none()
-            }
             Message::ProfilePresenceSelected(p) => {
                 self.profile_draft.presence = p;
+                self.profile_status_menu_open = false;
+                self.profile_draft.updated_at_ms = chrono::Utc::now().timestamp_millis();
+                let _ = self.db.upsert_profile_local(&self.profile_draft);
+                if let Some(ref net) = self.net {
+                    net.set_local_presence(p);
+                }
                 Task::none()
             }
             Message::SpaceNicknameChanged(s) => {
@@ -2252,6 +3305,10 @@ impl ChudCordApp {
                             member_profile: SpaceMemberProfile {
                                 nickname: if nick.is_empty() { None } else { Some(nick) },
                                 avatar_blob: None,
+                                banner_blob: None,
+                                bio: None,
+                                avatar_decoration: None,
+                                profile_frame: None,
                                 updated_at_ms: chrono::Utc::now().timestamp_millis(),
                             },
                         },
@@ -2543,6 +3600,19 @@ impl ChudCordApp {
                 self.save_config();
                 Task::none()
             }
+            Message::ToggleReducedMotion(v) => {
+                self.config.general.reduced_motion = v;
+                self.save_config();
+                Task::none()
+            }
+            Message::SettingsSearchChanged(q) => {
+                self.settings_search = q;
+                Task::none()
+            }
+            Message::ClearSettingsSearch => {
+                self.settings_search.clear();
+                Task::none()
+            }
             Message::ToggleRevealRecoveryPhrase => {
                 self.reveal_recovery_phrase = !self.reveal_recovery_phrase;
                 Task::none()
@@ -2621,6 +3691,10 @@ impl ChudCordApp {
             }
         }
     }
+}
+
+fn snap_chat() -> Task<Message> {
+    operation::snap_to_end(CHAT_SCROLL_ID)
 }
 
 fn guess_mime(filename: &str) -> &'static str {

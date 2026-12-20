@@ -8,13 +8,13 @@
 
 | Area | Decision |
 |---|---|
-| **Networking** | Pure P2P over the internet via **Iroh** (QUIC + free public NAT-traversal relays/STUN) for ~2–15 peer friend groups. |
+| **Networking** | Pure P2P over the internet via **Iroh 1.7** (QUIC + free public NAT-traversal relays/STUN) with compact binary **Postcard** framing (`/chudcord/sync/2`), full-mesh **Peer Exchange (PEX)**, and **5s Presence Heartbeats** (18s liveness timeout) for ~2–15 peer friend groups. |
 | **Persistence & Offline Sync** | Decentralized peer-synced history: signed append-only event log / CRDT persisted locally in **SQLite** (+ FTS5 full-text search). Offline friends catch up automatically from any online peer on reconnect. |
-| **Social Model & Permissions** | **Spaces** (Discord-like servers with text & voice channels) + **1:1 DMs**, lightweight roles (**Owner / Admin / Member**), and copy-pasteable invite tickets (`chudcord://...`). |
+| **Social Model & Permissions** | **Spaces** (Discord-like servers with text & voice channels) + **Home (Friends & 1:1 DMs)** with automatic 1-way X25519 **`DmHandshake`** (no pre-exchanged codes required), lightweight roles (**Owner / Admin / Member**), and copy-pasteable invite tickets (`chudcord://...`). |
 | **Target Platforms** | **Windows-first** with cross-platform Rust traits isolating platform-specific capture/audio/tray backends so Linux & macOS can be added cleanly. |
-| **UI Stack** | **`iced`** (pure Rust, GPU-accelerated via `wgpu`), Elm architecture, custom `wgpu` shader widgets for zero-copy screen share rendering. |
-| **Voice Chat** | **Opus** over Iroh QUIC unreliable datagrams in a P2P mesh, VAD + Push-to-Talk, **RNNoise** (`nnnoiseless`) noise suppression, per-user volume/local mute, device picker & mic test. |
-| **Screen Sharing** | Windows Graphics Capture (full monitor + individual window) + optional per-app / system audio (WASAPI loopback), 720p/1080p 30/60fps, GPU hardware H.264 (Windows Media Foundation) with software fallback. |
+| **UI Stack** | **`iced 0.14`** (pure Rust, GPU-accelerated via `wgpu`), Elm architecture, matching the current Discord desktop client (Server Rail + Home/Friends, Server dropdown, hover-only floating message toolbars, overlapping cutout status dots, 16:9 black Voice Stage, full-screen Settings with `ESC`). |
+| **Voice Chat** | **Opus** over binary Postcard Iroh QUIC unreliable datagrams in a P2P mesh with direct QUIC-to-WASAPI mixer delivery, VAD + Push-to-Talk, **RNNoise** (`nnnoiseless`) noise suppression, per-user volume/local mute, device picker & mic test. |
+| **Screen Sharing** | Persistent DXGI Desktop Duplication (`xcap::VideoRecorder`) + cached window capture + optional WASAPI loopback stereo Opus, 720p/1080p 30/60fps, multi-core **Tile-Delta SIMD** codec (`fast_image_resize` AVX2 + `rayon` 8-strip parallel `jpeg-encoder` SIMD + `zune-jpeg` SIMD + `128×64` dirty-tile skipping) over persistent ordered per-viewer QUIC streams with 2-frame backpressure and a dedicated background decoder thread. |
 | **Screen Share Fan-out** | Opt-in **"Watch Stream"**; direct P2P for 1–3 viewers, automatic **2-hop peer-relay tree** for 4+ viewers so the broadcaster's upload isn't saturated. |
 | **Text Chat & Media** | Markdown & code blocks, replies, emoji reactions, message edits/deletes, local full-text search, P2P image/file attachments via content-addressed BLAKE3 blobs (`iroh-blobs`) with size/cache caps. |
 | **Client Customization** | Built-in presets + live in-app theme editor & importable **TOML** theme files (colors, accents, fonts, spacing, radii), Cozy/Compact layout density, custom `.wav`/`.ogg` audio cues, full global & in-app keybind remapping. |
@@ -84,10 +84,11 @@ Every mutation in a Space or DM is modeled as an immutable, content-addressed, s
   - `ProfileUpdated` (global LWW record), `SpaceMemberProfileUpdated` (per-Space nickname/avatar LWW)
   - `KeyEpochRotated`
 
-**Anti-Entropy Sync Protocol (over Iroh ALPN `/chudcord/sync/1`)**:
-1. **Live broadcast**: Online peers in a Space exchange new `SyncEvent` envelopes immediately over peer-to-peer streams / `iroh-gossip` topics keyed by `space_id`.
-2. **Offline catch-up**: When two peers connect (or periodically on reconnect), they exchange compact **frontier summaries** (known `event_id` set / HLC high-water marks per Space). Missing events are streamed over a bidirectional QUIC stream, verified (signature + permissions), persisted to SQLite, and projected into materialized views (`messages`, `messages_fts`, `channels`, `members`, `profiles`).
-3. **Attachments & Profile Media**: Stored by BLAKE3 hash (`BlobHash`). Messages and profiles reference `(hash, mime, size, filename)`. Peers fetch blobs lazily on demand (or auto-fetch below the user's configured `auto_download_max_bytes` setting) with LRU disk cache eviction.
+**Anti-Entropy Sync, PEX & Heartbeat Protocol (over Iroh ALPN `/chudcord/sync/2`, binary `postcard` framing)**:
+1. **Live broadcast & 1-way `DmHandshake`**: Online peers in a Space exchange new `SyncEvent` envelopes immediately over QUIC streams. Clicking any member sends a `DmHandshake` carrying the initiator's signed `DeviceCertificate` and `PeerHint` so the recipient automatically derives the shared X25519 `dm_key` and syncs the thread.
+2. **5s Mesh Heartbeats & Peer Exchange (PEX)**: Every 5 seconds, nodes broadcast `MeshHeartbeat` with live `PresenceStatus`, `VoiceParticipantState`, and per-Space `PeerHint` lists so peers discover each other directly even if the original inviter goes offline; peers silent for >18s are pruned to `Offline`.
+3. **Offline catch-up**: When two peers connect (or periodically every 15s), they exchange compact **frontier summaries** (known `event_id` set per Space). Missing events are streamed over a bidirectional QUIC stream, verified (signature + permissions), persisted to SQLite, and projected into materialized views (`messages`, `messages_fts`, `channels`, `members`, `profiles`).
+4. **Attachments & Profile Media**: Stored by BLAKE3 hash (`BlobHash`). Messages and profiles reference `(hash, mime, size, filename)`. Peers fetch blobs lazily on demand (or auto-fetch below the user's configured `auto_download_max_bytes` setting) with LRU disk cache eviction.
 
 ### 3.3 Voice & Screen Sharing Pipeline (`chudcord-media`)
 
@@ -100,11 +101,12 @@ All OS-specific capture and audio playback sits behind traits:
 - 20ms PCM frames (48 kHz mono) -> optional RNNoise (`nnnoiseless`) denoising -> VAD / PTT gate -> Opus encode (~48 kbps) -> encrypted QUIC unreliable datagram with `(channel_id, seq, timestamp)`.
 - Receiver jitter buffer -> Opus decode -> per-user gain/mute mixer -> output device.
 
-**Screen Share Transport & 2-Hop Peer Relay Tree (ALPN `/chudcord/video/1`)**:
-- Broadcaster encodes a single H.264 bitstream (CBR/VBR target per preset: 720p30, 720p60, 1080p30, 1080p60) + optional 48kHz stereo Opus system audio.
+**Screen Share Transport & 2-Hop Peer Relay Tree (ordered QUIC streams, Tile-Delta SIMD)**:
+- Broadcaster captures via persistent Windows DXGI Desktop Duplication (`xcap::VideoRecorder`) or cached window handles, downscales with AVX2 `fast_image_resize`, and encodes 8-strip parallel SIMD JPEG keyframes + `128×64` dirty-tile deltas (0 bytes on idle desktop, adaptive bitrate) plus optional 48kHz stereo Opus system audio.
+- Each viewer receives frames over a single persistent ordered QUIC stream (`VideoStreamInit` + `VideoStreamFrame`) fed by a bounded 2-frame backpressure queue (drops stale frames + triggers a fresh keyframe on congestion instead of queuing lag) and decoded on a dedicated background OS thread (`chudcord-video-decoder`) into `Arc<Vec<u8>>`.
 - Only peers who click **"Watch Stream"** subscribe.
-- **1–3 viewers**: direct QUIC stream/datagrams from broadcaster.
-- **4+ viewers**: broadcaster designates up to 3 Tier-1 viewers (selected by lowest RTT / best advertised upload cap) and assigns remaining Tier-2 viewers to forward from a Tier-1 peer. If a Tier-1 peer disconnects, Tier-2 viewers seamlessly re-parent to broadcaster or another Tier-1 peer and request an immediate IDR keyframe.
+- **1–3 viewers**: direct QUIC stream from broadcaster.
+- **4+ viewers**: broadcaster designates up to 3 Tier-1 viewers and assigns remaining Tier-2 viewers to forward from a Tier-1 peer. If a Tier-1 peer disconnects, Tier-2 viewers seamlessly re-parent to broadcaster or another Tier-1 peer and request an immediate keyframe.
 
 ### 3.4 Client Customization & Theme Engine
 

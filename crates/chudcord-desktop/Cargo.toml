@@ -1,0 +1,33 @@
+[package]
+name = "chudcord-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "chudcord_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "chudcord-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+chudcord-core.workspace = true
+chudcord-media.workspace = true
+chudcord-net.workspace = true
+chudcord-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = "2"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

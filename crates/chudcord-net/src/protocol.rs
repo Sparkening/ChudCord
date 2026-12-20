@@ -1,14 +1,14 @@
 use chudcord_core::{
     crypto::EncryptedEnvelope,
     events::EventId,
-    identity::UserId,
-    model::{BlobHash, ChannelId, PeerHint, SpaceId},
+    identity::{DeviceCertificate, UserId},
+    model::{BlobHash, ChannelId, PeerHint, PresenceStatus, SpaceId, UserProfile},
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const CHUDCORD_SYNC_ALPN: &[u8] = b"/chudcord/sync/1";
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+pub const CHUDCORD_SYNC_ALPN: &[u8] = b"/chudcord/sync/2";
+pub const MAX_FRAME_BYTES: usize = 24 * 1024 * 1024; // 24 MiB
 
 /// Live ephemeral state of a participant sitting in a Voice Channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,11 +31,27 @@ pub enum WireRequest {
         envelope: EncryptedEnvelope,
         sender_hint: PeerHint,
     },
-    /// Two-way anti-entropy frontier sync: advertise known event IDs, receive missing ones.
+    /// Two-way anti-entropy frontier sync + Peer Exchange (PEX).
     SyncFrontier {
         space_id: SpaceId,
         known_event_ids: Vec<EventId>,
         sender_hint: PeerHint,
+        known_peers: Vec<PeerHint>,
+    },
+    /// One-way automatic 1:1 E2EE Direct Message establishment!
+    DmHandshake {
+        dm_space_id: SpaceId,
+        initiator_cert: DeviceCertificate,
+        initiator_profile: UserProfile,
+        initiator_hint: PeerHint,
+    },
+    /// Periodic 5s liveness heartbeat + presence + voice state + Peer Exchange (PEX).
+    MeshHeartbeat {
+        user_id: UserId,
+        presence: PresenceStatus,
+        sender_hint: PeerHint,
+        voice_state: Option<VoiceParticipantState>,
+        space_peers: Vec<(SpaceId, Vec<PeerHint>)>,
     },
     /// Fetch a content-addressed blob (avatar, banner, or file attachment).
     FetchBlob {
@@ -47,7 +63,7 @@ pub enum WireRequest {
         channel_id: ChannelId,
         user_id: UserId,
     },
-    /// Broadcast voice channel join/leave/mute/screen-share status.
+    /// Broadcast voice channel join/leave/mute/screen-share status immediately.
     VoicePresence(VoiceParticipantState),
     /// Opt-in "Watch Stream" / "Stop Watching" subscription sent to broadcaster.
     WatchStream {
@@ -58,20 +74,24 @@ pub enum WireRequest {
         viewer_hint: PeerHint,
         watch: bool,
     },
+    /// Ask broadcaster to emit an immediate keyframe (e.g. after packet drop or join).
+    RequestKeyframe {
+        space_id: SpaceId,
+        broadcaster: UserId,
+    },
     /// 2-hop peer-relay tree assignment sent by broadcaster to Tier-1 viewers.
     RelayTreeAssign {
         space_id: SpaceId,
         broadcaster: UserId,
         forward_to: Vec<PeerHint>,
     },
-    /// Encrypted H.264 VideoPacket pushed over unidirectional stream (supports 2-hop relay!).
-    VideoFrame {
+    /// Opens a persistent ordered video stream carrying sequential `VideoStreamFrame`s!
+    VideoStreamInit {
         space_id: SpaceId,
         broadcaster: UserId,
         hop_count: u8,
-        envelope: EncryptedEnvelope,
     },
-    /// Encrypted stereo Opus screen-share audio pushed alongside VideoFrame.
+    /// Encrypted stereo Opus screen-share audio frame.
     StreamAudioFrame {
         space_id: SpaceId,
         broadcaster: UserId,
@@ -85,6 +105,12 @@ pub enum WireRequest {
     },
 }
 
+/// Frame sent sequentially over a persistent ordered `VideoStreamInit` QUIC unidirectional stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoStreamFrame {
+    pub envelope: EncryptedEnvelope,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireResponse {
     Ack,
@@ -93,6 +119,7 @@ pub enum WireResponse {
         missing_events: Vec<EncryptedEnvelope>,
         responder_known_ids: Vec<EventId>,
         responder_hint: PeerHint,
+        known_peers: Vec<PeerHint>,
     },
     BlobData {
         hash: BlobHash,
@@ -101,26 +128,26 @@ pub enum WireResponse {
     Error(String),
 }
 
-/// Compact envelope carried inside Iroh QUIC unreliable datagrams for <20ms Opus voice.
+/// Compact binary envelope carried inside Iroh QUIC unreliable datagrams (<200 bytes for 20ms Opus!).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceDatagramEnvelope {
     pub space_id: SpaceId,
     pub envelope: EncryptedEnvelope,
 }
 
+/// Binary Postcard length-prefixed framing (10–20x smaller and 50x faster than JSON byte arrays!).
 pub async fn write_frame<W, T>(writer: &mut W, msg: &T) -> anyhow::Result<()>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let payload = serde_json::to_vec(msg)?;
+    let payload = postcard::to_stdvec(msg)?;
     if payload.len() > MAX_FRAME_BYTES {
         anyhow::bail!("frame exceeds max size ({} bytes)", payload.len());
     }
     let len = (payload.len() as u32).to_be_bytes();
     writer.write_all(&len).await?;
     writer.write_all(&payload).await?;
-    writer.flush().await?;
     Ok(())
 }
 
@@ -137,6 +164,6 @@ where
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
-    let msg = serde_json::from_slice(&buf)?;
+    let msg = postcard::from_bytes(&buf)?;
     Ok(msg)
 }

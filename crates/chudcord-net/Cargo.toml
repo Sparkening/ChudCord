@@ -11,8 +11,12 @@ chudcord-storage.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 iroh.workspace = true
+postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+jpeg-encoder.workspace = true

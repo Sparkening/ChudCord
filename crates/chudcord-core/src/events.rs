@@ -8,8 +8,9 @@ use crate::{
     crypto::EncryptedEnvelope,
     identity::{DeviceCertificate, LocalIdentity, UserId},
     model::{
-        AttachmentRef, BlobHash, ChannelId, ChannelKind, MessageId, Role, SpaceId,
-        SpaceMemberProfile, UserProfile,
+        AttachmentRef, BlobHash, ChannelId, ChannelKind, CustomEmoji, CustomSticker, EmojiId,
+        FolderId, GuildRole, MessageId, Poll, PollId, Role, RoleId, ServerFolder, SoundboardClip,
+        SoundboardClipId, SpaceId, SpaceMemberProfile, StickerId, UserProfile,
     },
     CoreError, CoreResult,
 };
@@ -123,6 +124,77 @@ pub enum EventPayload {
     },
     SpaceMemberProfileUpdated {
         member_profile: SpaceMemberProfile,
+    },
+    SpaceBrandingUpdated {
+        banner_blob: Option<BlobHash>,
+        vanity_slug: Option<String>,
+    },
+    GroupDmCreated {
+        name: String,
+        member_ids: Vec<UserId>,
+        default_text_channel_id: ChannelId,
+        default_voice_channel_id: Option<ChannelId>,
+    },
+    ChannelHierarchyUpdated {
+        channel_id: ChannelId,
+        category_id: Option<ChannelId>,
+        position: i32,
+        bitrate_kbps: u32,
+    },
+    ThreadCreated {
+        thread_id: ChannelId,
+        parent_channel_id: ChannelId,
+        starter_message_id: Option<MessageId>,
+        name: String,
+    },
+    GuildRoleUpserted {
+        role: GuildRole,
+    },
+    GuildRoleDeleted {
+        role_id: RoleId,
+    },
+    MemberGuildRolesSet {
+        target_user_id: UserId,
+        role_ids: Vec<RoleId>,
+    },
+    MessagePinToggled {
+        message_id: MessageId,
+        pinned: bool,
+    },
+    SuperReactionAdded {
+        message_id: MessageId,
+        emoji: String,
+    },
+    CustomEmojiUpserted {
+        emoji: CustomEmoji,
+    },
+    CustomEmojiDeleted {
+        emoji_id: EmojiId,
+    },
+    CustomStickerUpserted {
+        sticker: CustomSticker,
+    },
+    CustomStickerDeleted {
+        sticker_id: StickerId,
+    },
+    SoundboardClipUpserted {
+        clip: SoundboardClip,
+    },
+    SoundboardClipDeleted {
+        clip_id: SoundboardClipId,
+    },
+    PollCreated {
+        poll: Poll,
+    },
+    PollVoteSet {
+        poll_id: PollId,
+        option_indices: Vec<usize>,
+    },
+    ServerFolderUpserted {
+        folder: ServerFolder,
+    },
+    ServerFolderDeleted {
+        folder_id: FolderId,
     },
 }
 
